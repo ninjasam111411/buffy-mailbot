@@ -431,6 +431,16 @@ def selftest() -> int:
         )
         == "question",
     )
+    check(
+        "a wrapped attribution is stripped",
+        strip_quoted(
+            "the question\n\nOn Mon, Dec 7, 2026 at 12:50 PM Sam Starner\n"
+            "<sam@example.com> wrote:\n> old thread\n"
+        )
+        == "the question",
+    )
+    prose = "On the parser I wrote:\nit strips quotes now"
+    check("prose ending in wrote: is not emptied", strip_quoted(prose) == prose)
 
     html_raw = _raw_email(
         subject="Buffy",
