@@ -74,11 +74,10 @@ SEARCH_QUERY = '"from:me subject:Buffy newer_than:7d"'
 FALLBACK_DAYS = 7
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
-HEADER_FIELDS = "Message-ID In-Reply-To References Subject From Date X-Buffy-Bot"
-HEADER_SPEC = (
-    "(X-GM-THRID BODY.PEEK[HEADER.FIELDS (" + HEADER_FIELDS + ")])"
-)
 FULL_SPEC = "(X-GM-THRID RFC822)"
+
+# Statuses where the same request can succeed a few minutes later.
+RETRYABLE_STATUS = (408, 409, 425, 429, 500, 502, 503, 504)
 
 MAX_CONTEXT_MESSAGES = 8
 MAX_BODY_CHARS = 1500
@@ -88,6 +87,10 @@ MAX_REPLY_CHARS = 6000
 
 class BotError(Exception):
     """Something the run cannot continue past, with a message safe to log."""
+
+
+class TransientError(BotError):
+    """A failure worth retrying: the next run should try this mail again."""
 
 
 # --------------------------------------------------------------------------- #
@@ -468,15 +471,16 @@ def ask_model(
         except urllib.error.HTTPError as exc:
             # The status only. Actions logs on a public repo are public, and an
             # echoed request body would put email text in them.
-            last_error = BotError(f"model API returned HTTP {exc.code}")
-            if exc.code not in (408, 409, 425, 429, 500, 502, 503, 504):
-                raise last_error
+            message = f"model API returned HTTP {exc.code}"
+            if exc.code not in RETRYABLE_STATUS:
+                raise BotError(message)
+            last_error = TransientError(message)
         except urllib.error.URLError as exc:
-            last_error = BotError(f"model API unreachable: {exc.reason}")
+            last_error = TransientError(f"model API unreachable: {exc.reason}")
         except (TimeoutError, OSError) as exc:
-            last_error = BotError(f"model API unreachable: {exc}")
+            last_error = TransientError(f"model API unreachable: {exc}")
         except json.JSONDecodeError as exc:
-            last_error = BotError(f"model API sent invalid JSON: {exc}")
+            last_error = TransientError(f"model API sent invalid JSON: {exc}")
         if attempt < 2:
             sleep(2 if attempt == 0 else 5)
 
@@ -523,16 +527,19 @@ def build_user_prompt(transcript: str) -> str:
     )
 
 
-def summarise_entries(entries: Sequence[ThreadMessage]) -> Dict[str, Any]:
-    """Which messages already have a reply, and how many bot replies are recent.
+def already_answered(entries: Sequence[ThreadMessage], parent_message_id: str) -> bool:
+    """A message is answered when any answer in the thread points back at it.
 
-    Every reply counts, a hand-written one by Sam included: the rule is never to
-    answer what somebody already answered. Bot authorship still comes from bodies,
-    not just headers, because a reply whose X-Buffy-Bot header was dropped in
-    transit is recognised by its sign-off, and that is what stops the bot answering
-    itself every five minutes forever.
+    Every reply counts, a hand-written one by Sam included. Bot authorship still
+    comes from bodies, not just headers, because a reply whose X-Buffy-Bot header
+    was dropped in transit is recognised by its sign-off, and that is what stops
+    the bot answering itself every five minutes forever.
     """
-    parents = [entry.in_reply_to for entry in entries if entry.in_reply_to]
+    return any(entry.in_reply_to == parent_message_id for entry in entries)
+
+
+def recent_bot_replies(entries: Sequence[ThreadMessage]) -> int:
+    """How many of the bot's own replies landed in this thread in the last day."""
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
     recent = 0
     for entry in entries:
@@ -543,11 +550,7 @@ def summarise_entries(entries: Sequence[ThreadMessage]) -> Dict[str, Any]:
             when = when.replace(tzinfo=timezone.utc)
         if when >= cutoff:
             recent += 1
-    return {"parents": parents, "recent": recent}
-
-
-def has_bot_reply_to(entries: Sequence[ThreadMessage], parent_message_id: str) -> bool:
-    return parent_message_id in summarise_entries(entries)["parents"]
+    return recent
 
 
 # --------------------------------------------------------------------------- #
@@ -595,23 +598,6 @@ def fetch_message(imap: imaplib.IMAP4_SSL, uid: str, spec: str = FULL_SPEC) -> T
             raw = item[1] if isinstance(item[1], bytes) else None
             break
     return thread_id, raw
-
-
-def fetch_headers(imap: imaplib.IMAP4_SSL, uids: Sequence[str]) -> List[Message]:
-    if not uids:
-        return []
-    status, data = imap.uid("FETCH", ",".join(uids), HEADER_SPEC)
-    if status != "OK" or not data:
-        return []
-    messages: List[Message] = []
-    for item in data:
-        if not isinstance(item, tuple) or not item[1]:
-            continue
-        try:
-            messages.append(message_from_bytes(item[1]))
-        except Exception:
-            continue
-    return messages
 
 
 def parse_message(raw: bytes) -> Message:
@@ -721,22 +707,6 @@ def _index_of(entries: Sequence[ThreadMessage], message_id: str) -> int:
     return len(entries) - 1
 
 
-def answered_elsewhere(imap: imaplib.IMAP4_SSL, parent_message_id: str, owner: str) -> bool:
-    """Second opinion, looking at the whole inbox rather than just the thread."""
-    try:
-        uids = imap_search(imap, ["HEADER", "In-Reply-To", f'"{parent_message_id}"'])
-    except BotError:
-        log("inbox-wide In-Reply-To search unavailable, relying on the thread")
-        return False
-    for message in fetch_headers(imap, uids[:10]):
-        if (
-            is_bot_authored(message, owner)
-            and parent_message_id in _header_text(message.get("In-Reply-To"))
-        ):
-            return True
-    return False
-
-
 def handle_uid(
     imap: imaplib.IMAP4_SSL,
     config: Config,
@@ -774,25 +744,18 @@ def handle_uid(
         mark_seen(imap, uid)
         return False
 
-    # Cheap check first: our own replies carry the header, so one header search
-    # settles the common case without pulling whole threads down every five minutes.
-    if answered_elsewhere(imap, parent_id, config.address):
+    # One rule, one owner: the thread decides. It sees every reply, whoever wrote
+    # it, including the bot's own when its header was stripped somewhere in transit.
+    uids = thread_uids(imap, thread_id)
+    thread = thread_entries(imap, uids, config.address)
+    if already_answered(thread, parent_id):
         if verbose:
             log(f"uid {uid}: already answered")
         mark_seen(imap, uid)
         return False
-
-    uids = thread_uids(imap, thread_id)
-    thread = thread_entries(imap, uids, config.address)
-    summary = summarise_entries(thread)
-    if parent_id in summary["parents"]:
-        # The reply is in the thread but its header did not survive; the sign-off did.
-        if verbose:
-            log(f"uid {uid}: already answered (signature match)")
-        mark_seen(imap, uid)
-        return False
-    if summary["recent"] >= config.max_per_thread:
-        log(f"uid {uid}: thread already has {summary['recent']} replies in 24h, stopping")
+    recent = recent_bot_replies(thread)
+    if recent >= config.max_per_thread:
+        log(f"uid {uid}: thread already has {recent} replies in 24h, stopping")
         mark_seen(imap, uid)
         return False
 
@@ -818,6 +781,11 @@ def handle_uid(
     try:
         reply_text = finalise_reply(ask_model(config, system_prompt(), prompt))
         failed = False
+    except TransientError as exc:
+        # Worth retrying: leave the mail unread and unanswered instead of burning
+        # the question on one bad five minutes.
+        log(f"uid {uid}: model unavailable, trying again next run: {str(exc)[:120]}")
+        return False
     except BotError as exc:
         log(f"uid {uid}: model failed: {str(exc)[:200]}")
         reply_text = failure_note(str(exc))
