@@ -1,0 +1,64 @@
+name: buffy-mailbot
+
+# Answers mail you send yourself with a subject starting with "Buffy".
+#
+# Repo secrets (Settings -> Secrets and variables -> Actions), never committed:
+#   GMAIL_ADDRESS        the mailbox to watch, e.g. sam.matthew.starner@gmail.com
+#   GMAIL_APP_PASSWORD   16-character Google app password (2FA must be on)
+#   FREEBUFF_API_KEY     key from freebuff.com/account/api
+# Optional repo variable: BUFFY_MODEL (default claude-sonnet-5-5)
+
+on:
+  schedule:
+    # Every 5 minutes, offset off the hour: GitHub queues hardest at :00 and :30.
+    - cron: "3-58/5 * * * *"
+    # Daily heartbeat, which keeps scheduled workflows from being disabled after
+    # 60 days without repository activity.
+    - cron: "17 8 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: buffy-mailbot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  reply:
+    # The heartbeat cron is the only schedule that skips this job.
+    if: github.event.schedule != '17 8 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Reply to Buffy mail
+        env:
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          FREEBUFF_API_KEY: ${{ secrets.FREEBUFF_API_KEY }}
+          BUFFY_MODEL: ${{ vars.BUFFY_MODEL }}
+        # Exits 0 with a warning while the secrets are unset, so the Actions tab
+        # stays clean until setup is finished.
+        run: python3 buffy_bot.py
+
+  heartbeat:
+    if: github.event.schedule == '17 8 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Commit a heartbeat file
+        run: |
+          mkdir -p state
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > state/heartbeat.txt
+          git config user.name "buffy-bot"
+          git config user.email "buffy-bot@users.noreply.github.com"
+          git add state/heartbeat.txt
+          git commit -m "chore: keep scheduled workflows enabled" || exit 0
+          git push
