@@ -8,6 +8,7 @@ from __future__ import annotations
 import imaplib
 import json
 import os
+import smtplib
 import tempfile
 from datetime import datetime, timezone
 from email.message import EmailMessage, Message
@@ -18,6 +19,8 @@ from typing import Any, Iterable, List, Optional, Sequence, Tuple
 import buffy_bot
 from buffy_bot import (
     _header_text,
+    _parse_date,
+    BOT_ANSWER_HEADER,
     BOT_HEADER,
     DEFAULT_API_URL,
     DEFAULT_MODEL,
@@ -48,7 +51,9 @@ from buffy_bot import (
     normalise_subject,
     parse_message,
     recent_bot_replies,
+    redact,
     run,
+    send_message,
     strip_quoted,
     subject_of,
     system_prompt,
@@ -122,11 +127,15 @@ class _FakeImap:
         owner: str,
         seen: Iterable[str] = (),
         no_gmail_search: bool = False,
+        drop_fetch: Iterable[str] = (),
+        refuse_thread_search: bool = False,
     ) -> None:
         self.entries = list(entries)
         self.owner = owner.lower()
         self.seen = set(seen)
         self.no_gmail_search = no_gmail_search
+        self.drop_fetch = set(drop_fetch)
+        self.refuse_thread_search = refuse_thread_search
         self.logged_out = False
 
     def select(self, mailbox: str, readonly: bool = False) -> Tuple[str, List[bytes]]:
@@ -157,6 +166,8 @@ class _FakeImap:
                 if "buffy" in subject_of(parse_message(raw)).lower()
             ]
         if key == "X-GM-THRID":
+            if self.refuse_thread_search:
+                raise imaplib.IMAP4.error("thread search refused")
             return [uid for uid, thrid, _ in self.entries if thrid == str(args[1])]
         if key == "HEADER":
             wanted = str(args[2]).strip('"')
@@ -172,6 +183,8 @@ class _FakeImap:
         spec = str(args[1]) if len(args) > 1 else ""
         data: List[Any] = []
         for uid in wanted:
+            if uid in self.drop_fetch:
+                continue
             for entry_uid, thrid, raw in self.entries:
                 if entry_uid != uid:
                     continue
@@ -395,6 +408,87 @@ def _pipeline_checks(check: Any) -> None:
         run(config, verbose=False)
         check("a transient failure sends nothing", len(sent) == 0)
         check("a transient failure leaves the mail unread", "60" not in retry.seen)
+
+        # 11. a thread longer than the fetch window still answers, even when the
+        #     question outside it carries a naive "-0000" date
+        long_entries: List[Tuple[str, str, bytes]] = [
+            (
+                "70",
+                "970",
+                _raw_email(
+                    subject="Buffy: long",
+                    sender=owner,
+                    to=owner,
+                    message_id="<l0@mail.gmail.com>",
+                    body="the question",
+                    date="Mon, 7 Dec 2026 13:00:00 -0000",
+                ),
+            )
+        ]
+        for index in range(20):
+            long_entries.append(
+                (
+                    str(71 + index),
+                    "970",
+                    _raw_email(
+                        subject="Re: Buffy: long",
+                        sender=owner,
+                        to=owner,
+                        message_id=f"<l{index + 1}@mail.gmail.com>",
+                        in_reply_to=f"<x{index}@mail.gmail.com>",
+                        body="an old answer\n\n\u2014 Buffy",
+                        date="Tue, 1 Jan 2019 10:00:00 -0500",
+                    ),
+                )
+            )
+        long_thread = _FakeImap(long_entries, owner=owner)
+        wire(long_thread)
+        sent.clear()
+        setattr(buffy_bot, "ask_model", fake_model)
+        run(config, verbose=False)
+        check(
+            "a parent outside the fetch window still answers",
+            len(sent) == 1 and sent[0]["In-Reply-To"] == "<l0@mail.gmail.com>" and "70" in long_thread.seen,
+        )
+
+        # 12. a thread that cannot be read completely is never answered twice
+        unreadable = _FakeImap(
+            [
+                question("80", "980", "Buffy: half read", "already answered once", "<q1@mail.gmail.com>"),
+                (
+                    "81",
+                    "980",
+                    _raw_email(
+                        subject="Re: Buffy: half read",
+                        sender=owner,
+                        to=owner,
+                        message_id="<r2@mail.gmail.com>",
+                        in_reply_to="<q1@mail.gmail.com>",
+                        body="the answer\n\n\u2014 Buffy",
+                        date="Tue, 1 Jan 2019 10:00:00 -0500",
+                    ),
+                ),
+            ],
+            owner=owner,
+            drop_fetch=("81",),
+        )
+        wire(unreadable)
+        sent.clear()
+        run(config, verbose=False)
+        check("an unreadable thread sends nothing", len(sent) == 0)
+        check("an unreadable thread leaves the mail unread", "80" not in unreadable.seen)
+
+        # 13. a refused thread search means unknown, not empty
+        refused = _FakeImap(
+            [question("90", "990", "Buffy: refused", "does this answer", "<s1@mail.gmail.com>")],
+            owner=owner,
+            refuse_thread_search=True,
+        )
+        wire(refused)
+        sent.clear()
+        run(config, verbose=False)
+        check("a refused thread search sends nothing", len(sent) == 0)
+        check("a refused thread search leaves the mail unread", "90" not in refused.seen)
     finally:
         for name, function in originals.items():
             setattr(buffy_bot, name, function)
@@ -518,6 +612,13 @@ def selftest() -> int:
         "a hand-written answer counts too",
         already_answered([user_entry, entry_of(hand_raw)], "<user-1@mail.gmail.com>"),
     )
+    check(
+        "a reply found only by its answers header counts",
+        already_answered(
+            [ThreadMessage("Buffy", "Re: Buffy", None, "x", answers="<lost@mail.gmail.com>")],
+            "<lost@mail.gmail.com>",
+        ),
+    )
 
     unsigned = parse_message(
         _raw_email(
@@ -586,6 +687,10 @@ def selftest() -> int:
         == ["<root@mail.gmail.com>", "<user-1@mail.gmail.com>"],
     )
     check("reply carries bot header", reply[BOT_HEADER] == "1")
+    check(
+        "reply records the parent it answers",
+        reply[BOT_ANSWER_HEADER] == "<user-1@mail.gmail.com>",
+    )
     check("reply is plain text", reply.get_content_type() == "text/plain")
     check("reply body intact", "Do this first." in reply.get_content())
     again = build_reply(
@@ -651,8 +756,57 @@ def selftest() -> int:
         empty_raised = False
     check("empty choices rejected", empty_raised)
 
+    # API hiccups that are worth another attempt
+    attempts = {"count": 0}
+
+    def flaky_opener(request: Any, timeout: int = 0) -> _FakeResponse:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return _FakeResponse(b'{"choices": []}')
+        return _FakeResponse(
+            json.dumps({"choices": [{"message": {"content": "Second time."}}]}).encode()
+        )
+
+    retried = ask_model(config, "sys", "user", opener=flaky_opener, sleep=lambda _s: None)
+    check("an empty 200 is retried", retried == "Second time." and attempts["count"] == 2)
+    try:
+        extract_reply({"choices": []})
+    except TransientError:
+        transient_empty = True
+    else:
+        transient_empty = False
+    check("no choices counts as transient", transient_empty)
+
+    # An SMTP connection that dies mid-send must not take the run down with it
+    saved_login = buffy_bot.smtp_login
+
+    class _DeadSmtp:
+        def send_message(self, _message: Any) -> None:
+            raise smtplib.SMTPServerDisconnected("connection lost")
+
+        def quit(self) -> None:
+            pass
+
+    buffy_bot.smtp_login = lambda _config: _DeadSmtp()
+    try:
+        send_message(config, EmailMessage(), sleep=lambda _s: None)
+        smtp_wrapped = False
+    except BotError as exc:
+        smtp_wrapped = "SMTP" in str(exc)
+    finally:
+        buffy_bot.smtp_login = saved_login
+    check("a dead smtp connection becomes a bot error", smtp_wrapped)
+
     # dates and the ignore list
     check("imap date format", imap_date(datetime(2026, 12, 7, tzinfo=timezone.utc)) == "07-Dec-2026")
+    offsetless = _parse_date("Mon, 7 Dec 2026 13:00:00 -0000")
+    offset = _parse_date("Mon, 7 Dec 2026 13:00:00 +0100")
+    check("a -0000 date is made aware", offsetless is not None and offsetless.tzinfo is not None)
+    check("an offset date is normalised to utc", offset is not None and offset.hour == 12)
+    check(
+        "addresses are redacted from logs",
+        redact("Gmail said <sam@example.com> failed") == "Gmail said <[address]> failed",
+    )
     with tempfile.TemporaryDirectory() as tmp:
         ignore_file = Path(tmp) / "ignore.txt"
         ignore_file.write_text("# comments skip\n<One@Mail>\n\n<two@mail>\n", encoding="utf-8")

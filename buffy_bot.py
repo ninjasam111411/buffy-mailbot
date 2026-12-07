@@ -65,6 +65,7 @@ DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_API_URL = "https://freebuff.com/api/v1/paid/chat/completions"
 
 BOT_HEADER = "X-Buffy-Bot"
+BOT_ANSWER_HEADER = "X-Buffy-Answers"
 SIGNATURE = "\u2014 Buffy"
 
 # Gmail's own search syntax, evaluated by the server. Deliberately NOT is:unread:
@@ -109,9 +110,21 @@ class Config:
     max_per_run: int = 5
 
 
+_ADDRESS = re.compile(r"[^\s<>@(),;:]+@[^\s<>@(),;:]+\.[A-Za-z]{2,}")
+
+
+def redact(text: Any) -> str:
+    """Mail addresses out of anything headed for the log.
+
+    This repo is public, so its Actions logs are public, and Gmail's own SMTP
+    errors routinely quote the recipient back at you.
+    """
+    return _ADDRESS.sub("[address]", str(text))
+
+
 def log(message: str) -> None:
     stamp = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
-    print(f"[{stamp}] {message}", flush=True)
+    print(f"[{stamp}] {redact(message)}", flush=True)
 
 
 def load_dotenv(path: Optional[Path] = None) -> None:
@@ -210,6 +223,23 @@ def clean_message_id(raw: Any) -> str:
     text = _header_text(raw)
     match = re.search(r"<[^<>]+>", text)
     return match.group(0) if match else text
+
+
+def _parse_date(raw: Any) -> Optional[datetime]:
+    """A Date header as an aware UTC datetime, or None.
+
+    Always aware on purpose: thread entries are sorted together, and a "-0000"
+    date parses naive, which makes that sort raise against aware neighbours.
+    """
+    try:
+        when = parsedate_to_datetime(_header_text(raw))
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        return when.replace(tzinfo=timezone.utc)
+    return when.astimezone(timezone.utc)
 
 
 def normalise_subject(subject: str) -> str:
@@ -366,6 +396,8 @@ def build_reply(
     reply[BOT_HEADER] = "1"
     if parent_message_id:
         reply["In-Reply-To"] = parent_message_id
+        # A second anchor for the dedupe: In-Reply-To is Gmail's to rewrite.
+        reply[BOT_ANSWER_HEADER] = parent_message_id
         chain = [part for part in (references or "").split() if part]
         if parent_message_id not in chain:
             chain.append(parent_message_id)
@@ -426,7 +458,8 @@ def build_payload(model: str, system: str, user: str) -> Dict[str, Any]:
 def extract_reply(data: Any) -> str:
     choices = data.get("choices") if isinstance(data, dict) else None
     if not choices:
-        raise BotError("model API returned no choices")
+        # A gateway hiccup that returns 200 with nothing: worth another attempt.
+        raise TransientError("model API returned no choices")
     first = choices[0] or {}
     message = first.get("message") or {}
     content = message.get("content")
@@ -438,7 +471,7 @@ def extract_reply(data: Any) -> str:
         content = first.get("text")
     text = (content or "").strip()
     if not text:
-        raise BotError("model API returned an empty reply")
+        raise TransientError("model API returned an empty reply")
     return text
 
 
@@ -481,6 +514,8 @@ def ask_model(
             last_error = TransientError(f"model API unreachable: {exc}")
         except json.JSONDecodeError as exc:
             last_error = TransientError(f"model API sent invalid JSON: {exc}")
+        except TransientError as exc:
+            last_error = exc
         if attempt < 2:
             sleep(2 if attempt == 0 else 5)
 
@@ -500,6 +535,7 @@ class ThreadMessage:
     body: str
     message_id: str = ""
     in_reply_to: str = ""
+    answers: str = ""
     is_bot: bool = False
 
 
@@ -535,7 +571,14 @@ def already_answered(entries: Sequence[ThreadMessage], parent_message_id: str) -
     was dropped in transit is recognised by its sign-off, and that is what stops
     the bot answering itself every five minutes forever.
     """
-    return any(entry.in_reply_to == parent_message_id for entry in entries)
+    target = (parent_message_id or "").strip().lower()
+    if not target:
+        return False
+    return any(
+        entry.in_reply_to.strip().lower() == target
+        or entry.answers.strip().lower() == target
+        for entry in entries
+    )
 
 
 def recent_bot_replies(entries: Sequence[ThreadMessage]) -> int:
@@ -573,7 +616,11 @@ def imap_search(imap: imaplib.IMAP4_SSL, criteria: Sequence[str]) -> List[str]:
         status, data = imap.uid("SEARCH", *criteria)
     except imaplib.IMAP4.error as exc:
         raise BotError(f"IMAP search failed: {exc}") from exc
-    if status != "OK" or not data:
+    if status != "OK":
+        # An empty list means "nothing matched"; a refused search means "unknown",
+        # and treating those alike is how a thread looks unanswered twice.
+        raise TransientError(f"IMAP search was refused ({status})")
+    if not data:
         return []
     found: List[str] = []
     for chunk in data:
@@ -637,7 +684,9 @@ def smtp_login(config: Config) -> smtplib.SMTP_SSL:
     return smtp
 
 
-def send_message(config: Config, message: EmailMessage) -> None:
+def send_message(
+    config: Config, message: EmailMessage, *, sleep: Any = time.sleep
+) -> None:
     last_error: Optional[Exception] = None
     for attempt in range(2):
         try:
@@ -652,8 +701,12 @@ def send_message(config: Config, message: EmailMessage) -> None:
             return
         except BotError as exc:
             last_error = exc
-            if attempt == 0:
-                time.sleep(2)
+        except (smtplib.SMTPException, OSError) as exc:
+            # The connection can drop after the server already took the mail. The
+            # run has to carry on, and the error text can quote the address.
+            last_error = BotError(f"Gmail SMTP send failed: {exc}")
+        if attempt == 0:
+            sleep(2)
     raise last_error or BotError("SMTP send failed")
 
 
@@ -671,32 +724,33 @@ def thread_uids(imap: imaplib.IMAP4_SSL, thread_id: str) -> List[str]:
 def thread_entries(imap: imaplib.IMAP4_SSL, uids: Sequence[str], owner: str) -> List[ThreadMessage]:
     """Full thread messages, oldest first. One fetch per message, used twice."""
     entries: List[ThreadMessage] = []
+    missing = 0
     for uid in list(uids)[-20:]:
         _, raw = fetch_message(imap, uid)
         if not raw:
+            missing += 1
             continue
         message = parse_message(raw)
         is_bot = is_bot_authored(message, owner)
         role = "Buffy" if is_bot else "Sam"
         if not is_bot and address_of(message) != owner:
             role = _header_text(message.get("From")) or "someone else"
-        try:
-            when = parsedate_to_datetime(_header_text(message.get("Date")))
-        except (TypeError, ValueError):
-            when = None
-        if when is not None and when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
         entries.append(
             ThreadMessage(
                 role=role,
                 subject=subject_of(message),
-                date=when,
+                date=_parse_date(message.get("Date")),
                 body=strip_quoted(message_text(message)),
                 message_id=clean_message_id(message.get("Message-ID")),
                 in_reply_to=clean_message_id(message.get("In-Reply-To")),
+                answers=clean_message_id(message.get(BOT_ANSWER_HEADER)),
                 is_bot=is_bot,
             )
         )
+    if missing:
+        # A half-read thread can make an answered mail look unanswered, and the
+        # duplicate reply that follows is worse than a five-minute delay.
+        raise TransientError(f"could not read {missing} message(s) in the thread")
     return entries
 
 
@@ -762,15 +816,11 @@ def handle_uid(
     history = [entry for entry in thread[: _index_of(thread, parent_id) + 1]]
     history = history[-MAX_CONTEXT_MESSAGES:]
     if not history or history[-1].message_id != parent_id:
-        try:
-            when = parsedate_to_datetime(_header_text(message.get("Date")))
-        except (TypeError, ValueError):
-            when = None
         history.append(
             ThreadMessage(
                 role="Sam",
                 subject=subject_of(message),
-                date=when,
+                date=_parse_date(message.get("Date")),
                 body=strip_quoted(message_text(message)),
                 message_id=parent_id,
             )
@@ -902,7 +952,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         config = config_from_env(strict=False)
     except BotError as exc:
-        print(f"buffy: {exc}", file=sys.stderr)
+        print(f"buffy: {redact(exc)}", file=sys.stderr)
         return 1
 
     if not config.address or not config.app_password or not config.api_key:
@@ -919,7 +969,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         limit = args.limit if args.limit and args.limit > 0 else config.max_per_run
         run(config, dry_run=args.dry_run, limit=limit, verbose=args.verbose)
     except BotError as exc:
-        print(f"buffy: {exc}", file=sys.stderr)
+        print(f"buffy: {redact(exc)}", file=sys.stderr)
         return 1
     return 0
 
