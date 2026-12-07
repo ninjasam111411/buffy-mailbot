@@ -1,0 +1,8 @@
+# Message-IDs the bot must never answer: the mail that was already in the mailbox
+# before it went live, including three replies sent by hand earlier today.
+# One per line. Lines starting with # are ignored. Safe to empty once you like.
+<CAC1FzK99B7_K5AcwUgzawz8onmtPe3bWB0Hk1VzOvxDuZBP1xw@mail.gmail.com>
+<CAC1FzK9ZZQx=RUvJVSVRQRN-g_9BNNJ_1TkWw6JCcrFJoKWLZw@mail.gmail.com>
+<CAC1FzK90aPbNLj0B1Tz+q6WynotN2i6DYtd9kOTkEL-eBFsC-A@mail.gmail.com>
+<CAC1FzK8FLN5L=+n-AaDrzeEbj7R4rxro7sXQOhjvTba0wr-60g@mail.gmail.com>
+<CAC1FzK9s5YX+RvFzAOyC+0MRT0bo+n2E8OLfdOdMePwSH=ooqA@mail.gmail.com>
