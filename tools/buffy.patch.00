@@ -1,0 +1,50 @@
+diff --git a/base/buffy_bot.py b/head/buffy_bot.py
+index 8aee2df..b28077a 100644
+--- a/base/buffy_bot.py
++++ b/head/buffy_bot.py
+@@ -65,6 +65,7 @@ DEFAULT_MODEL = "claude-sonnet-5-5"
+ DEFAULT_API_URL = "https://freebuff.com/api/v1/paid/chat/completions"
+ 
+ BOT_HEADER = "X-Buffy-Bot"
++BOT_ANSWER_HEADER = "X-Buffy-Answers"
+ SIGNATURE = "\u2014 Buffy"
+ 
+ # Gmail's own search syntax, evaluated by the server. Deliberately NOT is:unread:
+@@ -109,9 +110,21 @@ class Config:
+     max_per_run: int = 5
+ 
+ 
++_ADDRESS = re.compile(r"[^\s<>@(),;:]+@[^\s<>@(),;:]+\.[A-Za-z]{2,}")
++
++
++def redact(text: Any) -> str:
++    """Mail addresses out of anything headed for the log.
++
++    This repo is public, so its Actions logs are public, and Gmail's own SMTP
++    errors routinely quote the recipient back at you.
++    """
++    return _ADDRESS.sub("[address]", str(text))
++
++
+ def log(message: str) -> None:
+     stamp = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
+-    print(f"[{stamp}] {message}", flush=True)
++    print(f"[{stamp}] {redact(message)}", flush=True)
+ 
+ 
+ def load_dotenv(path: Optional[Path] = None) -> None:
+@@ -212,6 +225,23 @@ def clean_message_id(raw: Any) -> str:
+     return match.group(0) if match else text
+ 
+ 
++def _parse_date(raw: Any) -> Optional[datetime]:
++    """A Date header as an aware UTC datetime, or None.
++
++    Always aware on purpose: thread entries are sorted together, and a "-0000"
++    date parses naive, which makes that sort raise against aware neighbours.
++    """
++    try:
++        when = parsedate_to_datetime(_header_text(raw))
++    except (TypeError, ValueError):
++        return None
++    if when is None:
