@@ -42,6 +42,9 @@ stays green while you set things up.
 - Never answers a message twice: it looks for any reply to that message, and a
   reply you wrote by hand counts too. The `X-Buffy-Bot` header is the main signal,
   with the `— Buffy` sign-off as the fallback for when the header is stripped.
+- If the model API is down or rate-limited, the mail stays unread and the next run
+  tries again: nothing is sent and nothing is marked read. A rejected key (401 or
+  403) is not worth retrying, so that one sends a short note instead.
 - Sends the last eight messages of the thread (quoted history removed) and answers
   the newest one, plain text: the prompt asks for at most 250 words, and anything
   longer than 6,000 characters is cut. Threaded with `In-Reply-To` and `References`.
