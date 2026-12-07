@@ -1,0 +1,21 @@
++        send_message(config, EmailMessage(), sleep=lambda _s: None)
++        smtp_wrapped = False
++    except BotError as exc:
++        smtp_wrapped = "SMTP" in str(exc)
++    finally:
++        buffy_bot.smtp_login = saved_login
++    check("a dead smtp connection becomes a bot error", smtp_wrapped)
++
+     # dates and the ignore list
+     check("imap date format", imap_date(datetime(2026, 12, 7, tzinfo=timezone.utc)) == "07-Dec-2026")
++    offsetless = _parse_date("Mon, 7 Dec 2026 13:00:00 -0000")
++    offset = _parse_date("Mon, 7 Dec 2026 13:00:00 +0100")
++    check("a -0000 date is made aware", offsetless is not None and offsetless.tzinfo is not None)
++    check("an offset date is normalised to utc", offset is not None and offset.hour == 12)
++    check(
++        "addresses are redacted from logs",
++        redact("Gmail said <sam@example.com> failed") == "Gmail said <[address]> failed",
++    )
+     with tempfile.TemporaryDirectory() as tmp:
+         ignore_file = Path(tmp) / "ignore.txt"
+         ignore_file.write_text("# comments skip\n<One@Mail>\n\n<two@mail>\n", encoding="utf-8")
