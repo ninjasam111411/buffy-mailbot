@@ -1,0 +1,623 @@
+"""Offline checks for buffy_bot.py: no network, no credentials.
+
+Run them with:  python3 buffy_bot.py --selftest
+"""
+
+from __future__ import annotations
+
+import imaplib
+import json
+import os
+import tempfile
+from datetime import datetime, timezone
+from email.message import EmailMessage, Message
+from email.utils import formatdate, parsedate_to_datetime
+from pathlib import Path
+from typing import Any, Iterable, List, Optional, Sequence, Tuple
+
+import buffy_bot
+from buffy_bot import (
+    _header_text,
+    BOT_HEADER,
+    DEFAULT_API_URL,
+    DEFAULT_MODEL,
+    SIGNATURE,
+    BotError,
+    Config,
+    ThreadMessage,
+    address_of,
+    ask_model,
+    build_payload,
+    build_reply,
+    build_user_prompt,
+    clean_message_id,
+    config_from_env,
+    extract_reply,
+    failure_note,
+    finalise_reply,
+    has_bot_reply_to,
+    imap_date,
+    is_bot_authored,
+    is_bot_message,
+    is_buffy_subject,
+    load_dotenv,
+    load_ignore,
+    message_text,
+    normalise_subject,
+    parse_message,
+    run,
+    strip_quoted,
+    subject_of,
+    summarise_entries,
+    system_prompt,
+    thread_transcript,
+)
+
+
+# --------------------------------------------------------------------------- #
+# offline self test
+# --------------------------------------------------------------------------- #
+
+
+def _raw_email(
+    *,
+    subject: str,
+    sender: str,
+    to: str,
+    body: str,
+    message_id: str,
+    in_reply_to: Optional[str] = None,
+    references: Optional[str] = None,
+    bot: bool = False,
+    html_only: bool = False,
+    date: Optional[str] = None,
+) -> bytes:
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = to
+    message["Subject"] = subject
+    message["Date"] = date or formatdate(localtime=False)
+    message["Message-ID"] = message_id
+    if in_reply_to:
+        message["In-Reply-To"] = in_reply_to
+    if references:
+        message["References"] = references
+    if bot:
+        message[BOT_HEADER] = "1"
+    if html_only:
+        message.set_content("<p>Need <b>help</b> with physics</p>", subtype="html")
+    else:
+        message.set_content(body)
+    return message.as_bytes()
+
+
+class _FakeResponse:
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+    def read(self) -> bytes:
+        return self._payload
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        return False
+
+
+def _headers_only(raw: bytes) -> bytes:
+    message = parse_message(raw)
+    lines = [f"{name}: {value}" for name, value in message.items()]
+    return ("\n".join(lines) + "\n\n").encode("utf-8", "replace")
+
+
+class _FakeImap:
+    """Enough of imaplib.IMAP4_SSL to drive run() with no network."""
+
+    def __init__(
+        self,
+        entries: Sequence[Tuple[str, str, bytes]],
+        owner: str,
+        seen: Iterable[str] = (),
+        no_gmail_search: bool = False,
+    ) -> None:
+        self.entries = list(entries)
+        self.owner = owner.lower()
+        self.seen = set(seen)
+        self.no_gmail_search = no_gmail_search
+        self.logged_out = False
+
+    def select(self, mailbox: str, readonly: bool = False) -> Tuple[str, List[bytes]]:
+        return "OK", [b"1"]
+
+    def logout(self) -> Tuple[str, List[bytes]]:
+        self.logged_out = True
+        return "BYE", [b""]
+
+    def uid(self, command: str, *args: Any) -> Tuple[str, List[Any]]:
+        if command == "SEARCH":
+            return "OK", [" ".join(self._search(args)).encode()]
+        if command == "FETCH":
+            return self._fetch(args)
+        if command == "STORE":
+            self.seen.add(str(args[0]))
+            return "OK", [b""]
+        return "NO", [None]
+
+    def _search(self, args: Sequence[str]) -> List[str]:
+        key = args[0].upper() if args else ""
+        if key in {"X-GM-RAW", "SUBJECT"}:
+            if key == "X-GM-RAW" and self.no_gmail_search:
+                raise imaplib.IMAP4.error("search is not supported here")
+            return [
+                uid
+                for uid, _, raw in self.entries
+                if "buffy" in subject_of(parse_message(raw)).lower()
+            ]
+        if key == "X-GM-THRID":
+            return [uid for uid, thrid, _ in self.entries if thrid == str(args[1])]
+        if key == "HEADER":
+            wanted = str(args[2]).strip('"')
+            return [
+                uid
+                for uid, _, raw in self.entries
+                if wanted in _header_text(parse_message(raw).get("In-Reply-To"))
+            ]
+        return []
+
+    def _fetch(self, args: Sequence[str]) -> Tuple[str, List[Any]]:
+        wanted = str(args[0]).split(",")
+        spec = str(args[1]) if len(args) > 1 else ""
+        data: List[Any] = []
+        for uid in wanted:
+            for entry_uid, thrid, raw in self.entries:
+                if entry_uid != uid:
+                    continue
+                content = _headers_only(raw) if "HEADER.FIELDS" in spec else raw
+                prefix = f"1 (X-GM-THRID {thrid} BODY[] {{{len(content)}}}".encode()
+                data.append((prefix, content))
+                break
+        return "OK", data
+
+
+def _pipeline_checks(check: Any) -> None:
+    """Drive run() end to end against a fake inbox, a fake SMTP and a fake model."""
+    owner = "sam.matthew.starner@gmail.com"
+    config = Config(address=owner, app_password="x", api_key="k")
+    sent: List[EmailMessage] = []
+    prompts: List[str] = []
+    patched = ("connect_imap", "send_message", "ask_model", "load_ignore")
+    originals = {name: getattr(buffy_bot, name) for name in patched}
+
+    def wire(imap: _FakeImap) -> None:
+        setattr(buffy_bot, "connect_imap", lambda _config: imap)
+
+    def question(uid: str, thrid: str, subject: str, body: str, message_id: str) -> Tuple[str, str, bytes]:
+        return (
+            uid,
+            thrid,
+            _raw_email(
+                subject=subject,
+                sender=owner,
+                to=owner,
+                message_id=message_id,
+                body=body,
+            ),
+        )
+
+    try:
+        setattr(buffy_bot, "load_ignore", lambda: set())
+        setattr(buffy_bot, "send_message", lambda _config, message: sent.append(message))
+
+        def fake_model(_config: Any, _system: str, user: str, **_kwargs: Any) -> str:
+            prompts.append(user)
+            return "Start with units.\n\n\u2014 Buffy"
+
+        setattr(buffy_bot, "ask_model", fake_model)
+
+        # 1. the ordinary case
+        first = _FakeImap(
+            [question("1", "500", "Buffy: physics", "Help me i dont know how to do physics", "<u1@mail.gmail.com>")],
+            owner=owner,
+        )
+        wire(first)
+        answered = run(config, verbose=False)
+        check("pipeline replies once", answered == 1 and len(sent) == 1)
+        check("pipeline marks mail read", "1" in first.seen)
+        check("pipeline logs out", first.logged_out)
+        if sent:
+            reply = sent[0]
+            check("pipeline threads reply", reply["In-Reply-To"] == "<u1@mail.gmail.com>")
+            check("pipeline sets bot header", reply[BOT_HEADER] == "1")
+            check("pipeline reply subject", reply["Subject"] == "Re: Buffy: physics")
+            check("pipeline reply signed", SIGNATURE in reply.get_content())
+
+        # 2. the same mail again, now answered: the header is gone but the sign-off stays
+        if sent:
+            stripped = sent[0].as_bytes()
+            parsed = parse_message(stripped)
+            del parsed[BOT_HEADER]
+            first.entries.append(("2", "500", parsed.as_bytes()))
+        sent.clear()
+        run(config, verbose=False)
+        check("pipeline skips answered mail", len(sent) == 0)
+        check(
+            "pipeline spots a reply without the header",
+            is_bot_authored(parse_message(first.entries[-1][2]), owner),
+        )
+
+        # 3. two unanswered mails in one thread: each answer fits its own message
+        pair = _FakeImap(
+            [
+                question("3", "550", "Buffy: first", "first question", "<p1@mail.gmail.com>"),
+                question("4", "550", "Buffy: first", "second question", "<p2@mail.gmail.com>"),
+            ],
+            owner=owner,
+        )
+        wire(pair)
+        sent.clear()
+        prompts.clear()
+        run(config, verbose=False)
+        check("pipeline answers both mails", len(sent) == 2)
+        check(
+            "first answer never sees the later mail",
+            len(prompts) == 2 and "second question" not in prompts[0],
+        )
+        check(
+            "second answer carries the whole thread in order",
+            len(prompts) == 2
+            and "second question" in prompts[1]
+            and prompts[1].index("first question") < prompts[1].index("second question"),
+        )
+
+        # 4. the thread cap
+        capped_entries: List[Tuple[str, str, bytes]] = [
+            question("10", "600", "Buffy: again", "one more please", "<u2@mail.gmail.com>")
+        ]
+        for index in range(6):
+            capped_entries.append(
+                (
+                    str(11 + index),
+                    "600",
+                    _raw_email(
+                        subject="Re: Buffy: again",
+                        sender=owner,
+                        to=owner,
+                        message_id=f"<b{index}@mail.gmail.com>",
+                        in_reply_to=f"<c{index}@mail.gmail.com>",
+                        body="answer\n\n\u2014 Buffy",
+                    ),
+                )
+            )
+        capped = _FakeImap(capped_entries, owner=owner)
+        wire(capped)
+        sent.clear()
+        run(config, verbose=False)
+        check("pipeline honours thread cap", len(sent) == 0 and "10" in capped.seen)
+
+        # 5. mail that is not for the bot
+        other = _FakeImap(
+            [
+                question("20", "700", "About buffy", "not addressed to the bot", "<u3@mail.gmail.com>"),
+                question("21", "700", "Hello Buffy", "only mentions the name", "<u6@mail.gmail.com>"),
+            ],
+            owner=owner,
+        )
+        wire(other)
+        sent.clear()
+        run(config, verbose=False)
+        check("pipeline ignores other mail", len(sent) == 0 and "20" in other.seen and "21" in other.seen)
+
+        # 6. the pre-install ignore list
+        ignored = _FakeImap(
+            [question("25", "720", "Buffy: old", "pre-install backlog", "<old@mail.gmail.com>")],
+            owner=owner,
+        )
+        wire(ignored)
+        setattr(buffy_bot, "load_ignore", lambda: {"<old@mail.gmail.com>"})
+        sent.clear()
+        run(config, verbose=False)
+        check("pipeline honours the ignore list", len(sent) == 0 and "25" in ignored.seen)
+        setattr(buffy_bot, "load_ignore", lambda: set())
+
+        # 7. Gmail search extension missing: fall back to plain IMAP search
+        fallback = _FakeImap(
+            [question("40", "900", "Buffy: fallback", "does the fallback work", "<u5@mail.gmail.com>")],
+            owner=owner,
+            no_gmail_search=True,
+        )
+        wire(fallback)
+        sent.clear()
+        run(config, verbose=False)
+        check("pipeline falls back without Gmail search", len(sent) == 1 and "40" in fallback.seen)
+
+        # 8. model failure still tells the owner, and does not retry forever
+        def boom(*_a: Any, **_k: Any) -> str:
+            raise BotError("model API returned HTTP 401. bad key")
+
+        setattr(buffy_bot, "ask_model", boom)
+        broken = _FakeImap(
+            [question("30", "800", "Buffy", "help", "<u4@mail.gmail.com>")],
+            owner=owner,
+        )
+        wire(broken)
+        sent.clear()
+        run(config, verbose=False)
+        check("pipeline sends failure note", len(sent) == 1)
+        if sent:
+            note_text = sent[0].get_content()
+            check("failure note explains", "Could not answer" in note_text and SIGNATURE in note_text)
+        check("pipeline marks failed mail read", "30" in broken.seen)
+    finally:
+        for name, function in originals.items():
+            setattr(buffy_bot, name, function)
+
+
+def selftest() -> int:
+    owner = "sam.matthew.starner@gmail.com"
+    checks: List[Tuple[str, bool]] = []
+
+    def check(name: str, condition: bool) -> None:
+        checks.append((name, bool(condition)))
+
+    # subject rules
+    check("plain subject matches", is_buffy_subject("Buffy"))
+    check("subject with colon matches", is_buffy_subject("Buffy: physics"))
+    check("replied subject matches", is_buffy_subject("Re: Buffy"))
+    check("fwd subject matches", is_buffy_subject("Fwd: RE: Buffy help"))
+    check("different subject rejected", not is_buffy_subject("buffering the stream"))
+    check("buffy mid-subject rejected", not is_buffy_subject("Hello Buffy"))
+    check("subject normalised", normalise_subject("Re: Fwd: Buffy") == "Buffy")
+
+    # parsing a user message and a bot reply
+    user_raw = _raw_email(
+        subject="Buffy: physics",
+        sender=f"Sam Starner <{owner}>",
+        to=f"Sam Starner <{owner}>",
+        message_id="<user-1@mail.gmail.com>",
+        body="Help me i dont know how to do physics\n\nOn Mon, Dec 7, 2026 at 12:50 PM "
+        "Sam Starner <sam.matthew.starner@gmail.com> wrote:\n> older text\n",
+    )
+    user = parse_message(user_raw)
+    check("from parsed", address_of(user) == owner)
+    check("not marked as bot", not is_bot_message(user))
+    check("not bot authored", not is_bot_authored(user, owner))
+    check(
+        "quoted history stripped",
+        strip_quoted(message_text(user)) == "Help me i dont know how to do physics",
+    )
+
+    html_raw = _raw_email(
+        subject="Buffy",
+        sender=owner,
+        to=owner,
+        message_id="<html-1@mail.gmail.com>",
+        body="",
+        html_only=True,
+    )
+    check("html body flattened", "help" in message_text(parse_message(html_raw)).lower())
+    check("html tags removed", "<b>" not in message_text(parse_message(html_raw)))
+
+    bot_raw = _raw_email(
+        subject="Re: Buffy: physics",
+        sender=f"Sam Starner <{owner}>",
+        to=owner,
+        message_id="<bot-1@mail.gmail.com>",
+        in_reply_to="<user-1@mail.gmail.com>",
+        references="<user-1@mail.gmail.com>",
+        body="Multiply both sides by mass.\n\n\u2014 Buffy",
+        bot=True,
+    )
+    bot = parse_message(bot_raw)
+    check("bot reply detected", is_bot_message(bot))
+
+    def entry_of(raw: bytes) -> ThreadMessage:
+        message = parse_message(raw)
+        is_bot = is_bot_authored(message, owner)
+        return ThreadMessage(
+            role="Buffy" if is_bot else "Sam",
+            subject=subject_of(message),
+            date=parsedate_to_datetime(_header_text(message.get("Date"))),
+            body=strip_quoted(message_text(message)),
+            message_id=clean_message_id(message.get("Message-ID")),
+            in_reply_to=clean_message_id(message.get("In-Reply-To")),
+            is_bot=is_bot,
+        )
+
+    user_entry = entry_of(user_raw)
+    bot_entry = entry_of(bot_raw)
+    check(
+        "bot reply found for parent",
+        has_bot_reply_to([user_entry, bot_entry], "<user-1@mail.gmail.com>"),
+    )
+    check(
+        "unrelated parent not answered",
+        not has_bot_reply_to([user_entry, bot_entry], "<user-2@mail.gmail.com>"),
+    )
+    check("recent reply counted", summarise_entries([user_entry, bot_entry])["recent"] == 1)
+
+    unsigned = parse_message(
+        _raw_email(
+            subject="Re: Buffy",
+            sender=owner,
+            to=owner,
+            message_id="<bot-2@mail.gmail.com>",
+            in_reply_to="<user-1@mail.gmail.com>",
+            body="no signature here",
+        )
+    )
+    check("unsigned reply is not bot mail", not is_bot_authored(unsigned, owner))
+    stripped = parse_message(
+        _raw_email(
+            subject="Re: Buffy",
+            sender=owner,
+            to=owner,
+            message_id="<bot-3@mail.gmail.com>",
+            in_reply_to="<user-1@mail.gmail.com>",
+            body="signature only\n\n\u2014 Buffy",
+        )
+    )
+    check("signature alone marks a reply as bot mail", is_bot_authored(stripped, owner))
+    fresh = parse_message(
+        _raw_email(
+            subject="Buffy: physics",
+            sender=owner,
+            to=owner,
+            message_id="<user-2@mail.gmail.com>",
+            body="a question\n\n\u2014 Buffy",
+        )
+    )
+    check("a sign-off alone is not a reply", not is_bot_authored(fresh, owner))
+
+    old_raw = _raw_email(
+        subject="Re: Buffy",
+        sender=owner,
+        to=owner,
+        message_id="<bot-old@mail.gmail.com>",
+        in_reply_to="<user-0@mail.gmail.com>",
+        body="old\n\n\u2014 Buffy",
+        bot=True,
+        date="Tue, 1 Jan 2019 10:00:00 -0500",
+    )
+    check(
+        "old reply not counted as recent",
+        summarise_entries([entry_of(old_raw)])["recent"] == 0,
+    )
+
+    # reply construction
+    reply = build_reply(
+        from_addr=owner,
+        to_addr=owner,
+        subject="Buffy: physics",
+        parent_message_id="<user-1@mail.gmail.com>",
+        references="<root@mail.gmail.com>",
+        body="Do this first.\n\n\u2014 Buffy",
+        message_id="<bot-2@mail.gmail.com>",
+        date="Mon, 7 Dec 2026 13:00:00 -0000",
+    )
+    check("reply subject prefixed", reply["Subject"] == "Re: Buffy: physics")
+    check("reply keeps parent", reply["In-Reply-To"] == "<user-1@mail.gmail.com>")
+    check(
+        "references chain extended",
+        reply["References"].split()
+        == ["<root@mail.gmail.com>", "<user-1@mail.gmail.com>"],
+    )
+    check("reply carries bot header", reply[BOT_HEADER] == "1")
+    check("reply is plain text", reply.get_content_type() == "text/plain")
+    check("reply body intact", "Do this first." in reply.get_content())
+    again = build_reply(
+        from_addr=owner,
+        to_addr=owner,
+        subject="Re: Buffy",
+        parent_message_id="<user-1@mail.gmail.com>",
+        body="x\n\n\u2014 Buffy",
+    )
+    check("re: not doubled", again["Subject"] == "Re: Buffy")
+
+    # reply finalising
+    check("signature added once", finalise_reply("Answer").count(SIGNATURE) == 1)
+    check(
+        "existing signature kept",
+        finalise_reply("Answer\n\n\u2014 Buffy").strip().endswith(SIGNATURE),
+    )
+    note = failure_note("model API returned HTTP 401. bad key")
+    check("failure note is short", len(note.splitlines()) <= 4 and SIGNATURE in note)
+
+    # prompt + payload
+    persona = system_prompt()
+    check("persona has no date placeholder", "{{DATE}}" not in persona)
+    check("persona names the signature", SIGNATURE.split()[-1] in persona)
+    transcript = thread_transcript(
+        [
+            ThreadMessage("Sam", "Buffy", None, "first question"),
+            ThreadMessage("Buffy", "Re: Buffy", None, "first answer"),
+        ]
+    )
+    check("transcript keeps both authors", "From: Sam" in transcript and "From: Buffy" in transcript)
+    payload = build_payload("claude-sonnet-5-5", "sys", build_user_prompt(transcript))
+    check("payload model", payload["model"] == "claude-sonnet-5-5")
+    check("payload not streaming", payload["stream"] is False)
+    check("payload roles", [m["role"] for m in payload["messages"]] == ["system", "user"])
+
+    # API parsing + request shape
+    calls: List[Any] = []
+
+    def fake_opener(request: Any, timeout: int = 0) -> _FakeResponse:
+        calls.append(request)
+        return _FakeResponse(
+            json.dumps({"choices": [{"message": {"content": "Do the reading."}}]}).encode()
+        )
+
+    config = Config(address=owner, app_password="x", api_key="k")
+    text = ask_model(config, "sys", "user", opener=fake_opener, sleep=lambda _s: None)
+    check("api reply parsed", text == "Do the reading.")
+    check("api used bearer auth", calls and calls[0].get_header("Authorization") == "Bearer k")
+    check("api hit default url", calls and calls[0].full_url == DEFAULT_API_URL)
+    list_reply = extract_reply(
+        {"choices": [{"message": {"content": [{"type": "text", "text": "a"}, {"text": "b"}]}}]}
+    )
+    check("list content joined", list_reply == "ab")
+    try:
+        extract_reply({"choices": []})
+    except BotError:
+        empty_raised = True
+    else:
+        empty_raised = False
+    check("empty choices rejected", empty_raised)
+
+    # dates and the ignore list
+    check("imap date format", imap_date(datetime(2026, 12, 7, tzinfo=timezone.utc)) == "07-Dec-2026")
+    with tempfile.TemporaryDirectory() as tmp:
+        ignore_file = Path(tmp) / "ignore.txt"
+        ignore_file.write_text("# comments skip\n<One@Mail>\n\n<two@mail>\n", encoding="utf-8")
+        entries = load_ignore(ignore_file)
+        check("ignore list parsed", entries == {"<one@mail>", "<two@mail>"})
+        check("missing ignore list is empty", load_ignore(Path(tmp) / "absent.txt") == set())
+
+    # config parsing
+    with tempfile.TemporaryDirectory() as tmp:
+        dotenv = Path(tmp) / ".env"
+        dotenv.write_text(
+            'GMAIL_ADDRESS="me@example.com"\nGMAIL_APP_PASSWORD=abcd efgh\n'
+            "FREEBUFF_API_KEY=secret\nBUFFY_MAX_PER_RUN=2\n",
+            encoding="utf-8",
+        )
+        saved = {k: os.environ.get(k) for k in (
+            "GMAIL_ADDRESS",
+            "GMAIL_APP_PASSWORD",
+            "FREEBUFF_API_KEY",
+            "BUFFY_MAX_PER_RUN",
+        )}
+        for key in saved:
+            os.environ.pop(key, None)
+        try:
+            load_dotenv(dotenv)
+            parsed = config_from_env()
+            check("dotenv address", parsed.address == "me@example.com")
+            check("dotenv password unspaced", parsed.app_password == "abcdefgh")
+            check("dotenv run limit", parsed.max_per_run == 2)
+            check("default model", parsed.model == DEFAULT_MODEL)
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    try:
+        config_from_env()
+        missing_raises = False
+    except BotError as exc:
+        missing_raises = "GMAIL" in str(exc) and "FREEBUFF_API_KEY" in str(exc)
+    check("missing settings reported", missing_raises)
+
+    # End to end over a fake inbox.
+    _pipeline_checks(check)
+
+    failures = [name for name, ok in checks if not ok]
+    for name in failures:
+        print(f"FAIL  {name}")
+    print(f"selftest: {len(checks) - len(failures)}/{len(checks)} checks passed")
+    return 1 if failures else 0
+
+
