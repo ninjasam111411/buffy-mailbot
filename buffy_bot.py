@@ -645,7 +645,11 @@ def already_answered(imap: imaplib.IMAP4_SSL, parent_message_id: str, thread: Se
     if has_bot_reply_to(thread, parent_message_id):
         return True
     # Thread search only sees the inbox, so ask Gmail directly as a second opinion.
-    uids = imap_search(imap, ["HEADER", "In-Reply-To", f'"{parent_message_id}"'])
+    try:
+        uids = imap_search(imap, ["HEADER", "In-Reply-To", f'"{parent_message_id}"'])
+    except BotError:
+        log("inbox-wide In-Reply-To search unavailable, relying on the thread")
+        return False
     for message in fetch_headers(imap, uids[:10]):
         if is_bot_message(message) and parent_message_id in _header_text(message.get("In-Reply-To")):
             return True
@@ -740,7 +744,11 @@ def run(config: Config, *, dry_run: bool = False, limit: int = 5, verbose: bool 
         status, data = imap.select("INBOX", readonly=False)
         if status != "OK":
             raise BotError(f"cannot open INBOX: {data}")
-        candidates = imap_search(imap, ["X-GM-RAW", SEARCH_QUERY])
+        try:
+            candidates = imap_search(imap, ["X-GM-RAW", SEARCH_QUERY])
+        except BotError:
+            log("Gmail search extension unavailable, using a plain IMAP search")
+            candidates = imap_search(imap, ["UNSEEN", "SUBJECT", '"Buffy"'])
         if verbose:
             log(f"{len(candidates)} unread candidate(s) from Gmail search")
         for uid in candidates:
@@ -826,10 +834,12 @@ class _FakeImap:
         entries: Sequence[Tuple[str, str, bytes]],
         owner: str,
         seen: Iterable[str] = (),
+        no_gmail_search: bool = False,
     ) -> None:
         self.entries = list(entries)
         self.owner = owner.lower()
         self.seen = set(seen)
+        self.no_gmail_search = no_gmail_search
         self.logged_out = False
 
     def select(self, mailbox: str, readonly: bool = False) -> Tuple[str, List[bytes]]:
@@ -852,6 +862,8 @@ class _FakeImap:
     def _search(self, args: Sequence[str]) -> List[str]:
         key = args[0].upper() if args else ""
         if key == "X-GM-RAW":
+            if self.no_gmail_search:
+                raise imaplib.IMAP4.error("search is not supported here")
             query = str(args[1]).lower() if len(args) > 1 else ""
             found: List[str] = []
             for uid, _, raw in self.entries:
@@ -864,6 +876,13 @@ class _FakeImap:
                     continue
                 found.append(uid)
             return found
+        if key == "UNSEEN":
+            word = str(args[2]).strip('"').lower() if len(args) > 2 else "buffy"
+            return [
+                uid
+                for uid, _, raw in self.entries
+                if uid not in self.seen and word in subject_of(parse_message(raw)).lower()
+            ]
         if key == "X-GM-THRID":
             return [uid for uid, thrid, _ in self.entries if thrid == str(args[1])]
         if key == "HEADER":
@@ -998,6 +1017,32 @@ def _pipeline_checks(check: Any) -> None:
         sent.clear()
         run(config, verbose=False)
         check("pipeline ignores other mail", len(sent) == 0)
+
+        # Gmail search extension missing: fall back to plain IMAP search.
+        fallback = _FakeImap(
+            [
+                (
+                    "40",
+                    "900",
+                    _raw_email(
+                        subject="Buffy: fallback",
+                        sender=owner,
+                        to=owner,
+                        message_id="<u5@mail.gmail.com>",
+                        body="does the fallback work",
+                    ),
+                )
+            ],
+            owner=owner,
+            no_gmail_search=True,
+        )
+        wire(fallback)
+        sent.clear()
+        run(config, verbose=False)
+        check(
+            "pipeline falls back without Gmail search",
+            len(sent) == 1 and "40" in fallback.seen,
+        )
 
         # Model failure still tells the owner, and does not retry forever.
         def boom(*_a: Any, **_k: Any) -> str:
