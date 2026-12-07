@@ -1,0 +1,50 @@
+     _header_text,
++    _parse_date,
++    BOT_ANSWER_HEADER,
+     BOT_HEADER,
+     DEFAULT_API_URL,
+     DEFAULT_MODEL,
+@@ -48,7 +51,9 @@ from buffy_bot import (
+     normalise_subject,
+     parse_message,
+     recent_bot_replies,
++    redact,
+     run,
++    send_message,
+     strip_quoted,
+     subject_of,
+     system_prompt,
+@@ -122,11 +127,15 @@ class _FakeImap:
+         owner: str,
+         seen: Iterable[str] = (),
+         no_gmail_search: bool = False,
++        drop_fetch: Iterable[str] = (),
++        refuse_thread_search: bool = False,
+     ) -> None:
+         self.entries = list(entries)
+         self.owner = owner.lower()
+         self.seen = set(seen)
+         self.no_gmail_search = no_gmail_search
++        self.drop_fetch = set(drop_fetch)
++        self.refuse_thread_search = refuse_thread_search
+         self.logged_out = False
+ 
+     def select(self, mailbox: str, readonly: bool = False) -> Tuple[str, List[bytes]]:
+@@ -157,6 +166,8 @@ class _FakeImap:
+                 if "buffy" in subject_of(parse_message(raw)).lower()
+             ]
+         if key == "X-GM-THRID":
++            if self.refuse_thread_search:
++                raise imaplib.IMAP4.error("thread search refused")
+             return [uid for uid, thrid, _ in self.entries if thrid == str(args[1])]
+         if key == "HEADER":
+             wanted = str(args[2]).strip('"')
+@@ -172,6 +183,8 @@ class _FakeImap:
+         spec = str(args[1]) if len(args) > 1 else ""
+         data: List[Any] = []
+         for uid in wanted:
++            if uid in self.drop_fetch:
++                continue
+             for entry_uid, thrid, raw in self.entries:
+                 if entry_uid != uid:
+                     continue
