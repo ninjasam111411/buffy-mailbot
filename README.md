@@ -43,15 +43,17 @@ stays green while you set things up.
   reply you wrote by hand counts too. The `X-Buffy-Bot` header is the main signal,
   with the `— Buffy` sign-off as the fallback for when the header is stripped.
 - Sends the last eight messages of the thread (quoted history removed) and answers
-  the newest one, plain text, at most 250 words, threaded with `In-Reply-To` and
-  `References`.
+  the newest one, plain text: the prompt asks for at most 250 words, and anything
+  longer than 6,000 characters is cut. Threaded with `In-Reply-To` and `References`.
 - Stops after 6 answers in one thread per day, and after 5 answers in one run.
 - `state/ignore.txt` holds Message-IDs that must never be answered, one per line.
   Mail that was in the mailbox before you installed the bot belongs there.
 
 ## Options
 
-Set these as repository *variables* (or environment variables locally):
+Set these as repository *variables* (Settings → Secrets and variables → Actions →
+Variables). Each one is passed to the job, and an unset one leaves its default in
+place:
 
 | Name | Default | Meaning |
 | --- | --- | --- |

@@ -6,7 +6,8 @@ name: buffy-mailbot
 #   GMAIL_ADDRESS        the mailbox to watch, e.g. sam.matthew.starner@gmail.com
 #   GMAIL_APP_PASSWORD   16-character Google app password (2FA must be on)
 #   FREEBUFF_API_KEY     key from freebuff.com/account/api
-# Optional repo variable: BUFFY_MODEL (default claude-sonnet-5-5)
+# Optional repo variables: BUFFY_MODEL (default claude-sonnet-5-5), BUFFY_API_URL,
+# BUFFY_MAX_PER_THREAD (default 6), BUFFY_MAX_PER_RUN (default 5).
 
 on:
   schedule:
@@ -43,6 +44,9 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           FREEBUFF_API_KEY: ${{ secrets.FREEBUFF_API_KEY }}
           BUFFY_MODEL: ${{ vars.BUFFY_MODEL }}
+          BUFFY_API_URL: ${{ vars.BUFFY_API_URL }}
+          BUFFY_MAX_PER_THREAD: ${{ vars.BUFFY_MAX_PER_THREAD }}
+          BUFFY_MAX_PER_RUN: ${{ vars.BUFFY_MAX_PER_RUN }}
         # Exits 0 with a warning while the secrets are unset, so the Actions tab
         # stays clean until setup is finished.
         run: python3 buffy_bot.py

@@ -275,23 +275,40 @@ _FROM_LINE = re.compile(r"^from:\s*\S", re.IGNORECASE)
 _SIGN_OFF = re.compile(r"^[\u2014\u2013-]\s*Buffy\s*$", re.IGNORECASE)
 
 
+def _looks_like_attribution(lines: Sequence[str], index: int) -> bool:
+    """An "On ... wrote:" line, including one hard-wrapped over two lines."""
+    line = lines[index].strip()
+    if _ATTRIBUTION.match(line):
+        return True
+    if not line.lower().startswith("on "):
+        return False
+    following = [item.strip().lower() for item in lines[index + 1 : index + 3]]
+    return any(item.endswith("wrote:") for item in following)
+
+
 def strip_quoted(text: str) -> str:
     """Drop the quoted history under a message, and nothing else.
 
-    Only unambiguous markers cut the body: an "On ... wrote:" attribution, an
-    "Original Message" rule, a "--" signature rule, or a pasted header block that
-    starts at "From:" and continues with more header lines. Lines beginning with
-    ">" are kept on purpose: a pasted traceback is evidence, not a quote.
+    Only unambiguous markers cut the body: an "On ... wrote:" attribution (even a
+    hard-wrapped one), an "Original Message" rule, a "--" signature rule, or a
+    pasted header block that starts at "From:" and continues with header lines.
+    Nothing is cut before there is text to keep, and lines beginning with ">" are
+    kept on purpose: a pasted traceback is evidence, not a quote.
     """
     lines = text.replace("\r\n", "\n").split("\n")
     kept: List[str] = []
     for index, line in enumerate(lines):
         stripped = line.strip()
-        if _ATTRIBUTION.match(stripped) or _ORIGINAL.match(stripped):
+        # Only cut once there is something to keep: a body that merely mentions a
+        # quote must never be emptied.
+        has_content = any(item.strip() for item in kept)
+        if has_content and (
+            _looks_like_attribution(lines, index) or _ORIGINAL.match(stripped)
+        ):
             break
         if stripped in {"--", "-- "}:
             break
-        if _FROM_LINE.match(stripped):
+        if has_content and _FROM_LINE.match(stripped):
             following = [item.strip() for item in lines[index + 1 : index + 3]]
             if any(_HEADER_LINE.match(item) for item in following):
                 break
