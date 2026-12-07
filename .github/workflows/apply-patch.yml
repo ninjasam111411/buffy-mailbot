@@ -1,0 +1,32 @@
+name: apply-patch
+
+# One-shot helper: stitches tools/buffy.patch.* back together, applies it, runs
+# the offline checks, commits the result and deletes itself. Dispatched by hand.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: apply, test, commit
+        run: |
+          set -euo pipefail
+          git config user.name "buffy-bot"
+          git config user.email "buffy-bot@users.noreply.github.com"
+          cat tools/buffy.patch.* > /tmp/buffy.patch
+          git apply --check -p2 /tmp/buffy.patch
+          git apply -p2 /tmp/buffy.patch
+          python3 buffy_bot.py --selftest
+          rm -f tools/buffy.patch.* .github/workflows/apply-patch.yml
+          git add -A
+          git commit -m "Make the thread read trustworthy before answering"
+          git push origin HEAD:main
