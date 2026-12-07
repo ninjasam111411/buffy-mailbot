@@ -29,7 +29,9 @@ jobs:
     # The heartbeat cron is the only schedule that skips this job.
     if: github.event.schedule != '17 8 * * *'
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    # Room for three 90s model attempts plus the IMAP work, without letting a hung
+    # run sit past the next few cron ticks.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
