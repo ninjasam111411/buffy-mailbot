@@ -1,0 +1,50 @@
++    answers: str = ""
+     is_bot: bool = False
+ 
+ 
+@@ -535,7 +571,14 @@ def already_answered(entries: Sequence[ThreadMessage], parent_message_id: str) -
+     was dropped in transit is recognised by its sign-off, and that is what stops
+     the bot answering itself every five minutes forever.
+     """
+-    return any(entry.in_reply_to == parent_message_id for entry in entries)
++    target = (parent_message_id or "").strip().lower()
++    if not target:
++        return False
++    return any(
++        entry.in_reply_to.strip().lower() == target
++        or entry.answers.strip().lower() == target
++        for entry in entries
++    )
+ 
+ 
+ def recent_bot_replies(entries: Sequence[ThreadMessage]) -> int:
+@@ -573,7 +616,11 @@ def imap_search(imap: imaplib.IMAP4_SSL, criteria: Sequence[str]) -> List[str]:
+         status, data = imap.uid("SEARCH", *criteria)
+     except imaplib.IMAP4.error as exc:
+         raise BotError(f"IMAP search failed: {exc}") from exc
+-    if status != "OK" or not data:
++    if status != "OK":
++        # An empty list means "nothing matched"; a refused search means "unknown",
++        # and treating those alike is how a thread looks unanswered twice.
++        raise TransientError(f"IMAP search was refused ({status})")
++    if not data:
+         return []
+     found: List[str] = []
+     for chunk in data:
+@@ -637,7 +684,9 @@ def smtp_login(config: Config) -> smtplib.SMTP_SSL:
+     return smtp
+ 
+ 
+-def send_message(config: Config, message: EmailMessage) -> None:
++def send_message(
++    config: Config, message: EmailMessage, *, sleep: Any = time.sleep
++) -> None:
+     last_error: Optional[Exception] = None
+     for attempt in range(2):
+         try:
+@@ -652,8 +701,12 @@ def send_message(config: Config, message: EmailMessage) -> None:
+             return
+         except BotError as exc:
+             last_error = exc
+-            if attempt == 0:
+-                time.sleep(2)

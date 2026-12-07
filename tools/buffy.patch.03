@@ -1,0 +1,50 @@
++        except (smtplib.SMTPException, OSError) as exc:
++            # The connection can drop after the server already took the mail. The
++            # run has to carry on, and the error text can quote the address.
++            last_error = BotError(f"Gmail SMTP send failed: {exc}")
++        if attempt == 0:
++            sleep(2)
+     raise last_error or BotError("SMTP send failed")
+ 
+ 
+@@ -671,32 +724,33 @@ def thread_uids(imap: imaplib.IMAP4_SSL, thread_id: str) -> List[str]:
+ def thread_entries(imap: imaplib.IMAP4_SSL, uids: Sequence[str], owner: str) -> List[ThreadMessage]:
+     """Full thread messages, oldest first. One fetch per message, used twice."""
+     entries: List[ThreadMessage] = []
++    missing = 0
+     for uid in list(uids)[-20:]:
+         _, raw = fetch_message(imap, uid)
+         if not raw:
++            missing += 1
+             continue
+         message = parse_message(raw)
+         is_bot = is_bot_authored(message, owner)
+         role = "Buffy" if is_bot else "Sam"
+         if not is_bot and address_of(message) != owner:
+             role = _header_text(message.get("From")) or "someone else"
+-        try:
+-            when = parsedate_to_datetime(_header_text(message.get("Date")))
+-        except (TypeError, ValueError):
+-            when = None
+-        if when is not None and when.tzinfo is None:
+-            when = when.replace(tzinfo=timezone.utc)
+         entries.append(
+             ThreadMessage(
+                 role=role,
+                 subject=subject_of(message),
+-                date=when,
++                date=_parse_date(message.get("Date")),
+                 body=strip_quoted(message_text(message)),
+                 message_id=clean_message_id(message.get("Message-ID")),
+                 in_reply_to=clean_message_id(message.get("In-Reply-To")),
++                answers=clean_message_id(message.get(BOT_ANSWER_HEADER)),
+                 is_bot=is_bot,
+             )
+         )
++    if missing:
++        # A half-read thread can make an answered mail look unanswered, and the
++        # duplicate reply that follows is worse than a five-minute delay.
++        raise TransientError(f"could not read {missing} message(s) in the thread")
+     return entries
+ 
+ 
