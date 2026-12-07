@@ -21,6 +21,7 @@ from buffy_bot import (
     BOT_HEADER,
     DEFAULT_API_URL,
     DEFAULT_MODEL,
+    MAX_REPLY_CHARS,
     SIGNATURE,
     BotError,
     Config,
@@ -331,7 +332,37 @@ def _pipeline_checks(check: Any) -> None:
         run(config, verbose=False)
         check("pipeline falls back without Gmail search", len(sent) == 1 and "40" in fallback.seen)
 
-        # 8. model failure still tells the owner, and does not retry forever
+        # 8. a hand-written answer already counts, so the owner is not answered twice
+        hand = _FakeImap(
+            [
+                question("50", "950", "Buffy: hand", "already handled", "<h1@mail.gmail.com>"),
+                (
+                    "51",
+                    "950",
+                    _raw_email(
+                        subject="Re: Buffy: hand",
+                        sender=owner,
+                        to=owner,
+                        message_id="<h2@mail.gmail.com>",
+                        in_reply_to="<h1@mail.gmail.com>",
+                        body="I sorted it out myself.\n\nSam",
+                    ),
+                ),
+            ],
+            owner=owner,
+        )
+        wire(hand)
+        sent.clear()
+        run(config, verbose=False)
+        # The hand-written note is itself a Buffy-subject mail, so it may be answered;
+        # the question it answers must not be.
+        check(
+            "pipeline never answers an answered question",
+            "50" in hand.seen
+            and not any(message["In-Reply-To"] == "<h1@mail.gmail.com>" for message in sent),
+        )
+
+        # 9. model failure still tells the owner, and does not retry forever
         def boom(*_a: Any, **_k: Any) -> str:
             raise BotError("model API returned HTTP 401. bad key")
 
@@ -386,6 +417,20 @@ def selftest() -> int:
         "quoted history stripped",
         strip_quoted(message_text(user)) == "Help me i dont know how to do physics",
     )
+    headerish = "Subject: my struggle\nTo: nobody\n\nI cannot do physics, help"
+    check("a header-ish body survives", strip_quoted(headerish) == headerish)
+    check(
+        "a pasted traceback survives",
+        "> Traceback (most recent call last) > ValueError"
+        in " ".join(strip_quoted("help\n\n> Traceback (most recent call last)\n> ValueError").split()),
+    )
+    check(
+        "a pasted header block is dropped",
+        strip_quoted(
+            "question\n\nFrom: Sam <sam@example.com>\nSent: today\nTo: Sam\n\nold text"
+        )
+        == "question",
+    )
 
     html_raw = _raw_email(
         subject="Buffy",
@@ -435,6 +480,18 @@ def selftest() -> int:
         not has_bot_reply_to([user_entry, bot_entry], "<user-2@mail.gmail.com>"),
     )
     check("recent reply counted", summarise_entries([user_entry, bot_entry])["recent"] == 1)
+    hand_raw = _raw_email(
+        subject="Re: Buffy: physics",
+        sender=owner,
+        to=owner,
+        message_id="<hand-1@mail.gmail.com>",
+        in_reply_to="<user-1@mail.gmail.com>",
+        body="Handled it myself.\n\nSam",
+    )
+    check(
+        "a hand-written answer counts too",
+        has_bot_reply_to([user_entry, entry_of(hand_raw)], "<user-1@mail.gmail.com>"),
+    )
 
     unsigned = parse_message(
         _raw_email(
@@ -522,6 +579,9 @@ def selftest() -> int:
     )
     note = failure_note("model API returned HTTP 401. bad key")
     check("failure note is short", len(note.splitlines()) <= 4 and SIGNATURE in note)
+    long_reply = finalise_reply("x" * (MAX_REPLY_CHARS + 500))
+    check("a long reply keeps the signature", long_reply.endswith(SIGNATURE))
+    check("a long reply stays within budget", len(long_reply) <= MAX_REPLY_CHARS)
 
     # prompt + payload
     persona = system_prompt()
