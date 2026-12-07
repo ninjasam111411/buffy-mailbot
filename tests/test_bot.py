@@ -26,7 +26,9 @@ from buffy_bot import (
     BotError,
     Config,
     ThreadMessage,
+    TransientError,
     address_of,
+    already_answered,
     ask_model,
     build_payload,
     build_reply,
@@ -36,7 +38,6 @@ from buffy_bot import (
     extract_reply,
     failure_note,
     finalise_reply,
-    has_bot_reply_to,
     imap_date,
     is_bot_authored,
     is_bot_message,
@@ -46,10 +47,10 @@ from buffy_bot import (
     message_text,
     normalise_subject,
     parse_message,
+    recent_bot_replies,
     run,
     strip_quoted,
     subject_of,
-    summarise_entries,
     system_prompt,
     thread_transcript,
 )
@@ -379,6 +380,21 @@ def _pipeline_checks(check: Any) -> None:
             note_text = sent[0].get_content()
             check("failure note explains", "Could not answer" in note_text and SIGNATURE in note_text)
         check("pipeline marks failed mail read", "30" in broken.seen)
+
+        # 10. a transient model failure leaves the mail for the next run
+        def flaky(*_a: Any, **_k: Any) -> str:
+            raise TransientError("model API unreachable: timed out")
+
+        setattr(buffy_bot, "ask_model", flaky)
+        retry = _FakeImap(
+            [question("60", "960", "Buffy: retry", "please try again", "<r1@mail.gmail.com>")],
+            owner=owner,
+        )
+        wire(retry)
+        sent.clear()
+        run(config, verbose=False)
+        check("a transient failure sends nothing", len(sent) == 0)
+        check("a transient failure leaves the mail unread", "60" not in retry.seen)
     finally:
         for name, function in originals.items():
             setattr(buffy_bot, name, function)
@@ -483,13 +499,13 @@ def selftest() -> int:
     bot_entry = entry_of(bot_raw)
     check(
         "bot reply found for parent",
-        has_bot_reply_to([user_entry, bot_entry], "<user-1@mail.gmail.com>"),
+        already_answered([user_entry, bot_entry], "<user-1@mail.gmail.com>"),
     )
     check(
         "unrelated parent not answered",
-        not has_bot_reply_to([user_entry, bot_entry], "<user-2@mail.gmail.com>"),
+        not already_answered([user_entry, bot_entry], "<user-2@mail.gmail.com>"),
     )
-    check("recent reply counted", summarise_entries([user_entry, bot_entry])["recent"] == 1)
+    check("recent reply counted", recent_bot_replies([user_entry, bot_entry]) == 1)
     hand_raw = _raw_email(
         subject="Re: Buffy: physics",
         sender=owner,
@@ -500,7 +516,7 @@ def selftest() -> int:
     )
     check(
         "a hand-written answer counts too",
-        has_bot_reply_to([user_entry, entry_of(hand_raw)], "<user-1@mail.gmail.com>"),
+        already_answered([user_entry, entry_of(hand_raw)], "<user-1@mail.gmail.com>"),
     )
 
     unsigned = parse_message(
@@ -548,7 +564,7 @@ def selftest() -> int:
     )
     check(
         "old reply not counted as recent",
-        summarise_entries([entry_of(old_raw)])["recent"] == 0,
+        recent_bot_replies([entry_of(old_raw)]) == 0,
     )
 
     # reply construction
