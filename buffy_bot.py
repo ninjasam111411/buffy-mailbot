@@ -84,7 +84,6 @@ MAX_CONTEXT_MESSAGES = 8
 MAX_BODY_CHARS = 1500
 MAX_INPUT_CHARS = 4000
 MAX_REPLY_CHARS = 6000
-QUOTE_MARKS = re.compile(r"^\s*>")
 
 
 class BotError(Exception):
@@ -272,26 +271,30 @@ def message_text(message: Message) -> str:
 _ATTRIBUTION = re.compile(r"^on\s.+wrote:\s*$", re.IGNORECASE)
 _ORIGINAL = re.compile(r"^-{2,}\s*(original message|forwarded message)\s*-{2,}", re.IGNORECASE)
 _HEADER_LINE = re.compile(r"^(from|sent|date|to|subject|cc):\s*\S", re.IGNORECASE)
+_FROM_LINE = re.compile(r"^from:\s*\S", re.IGNORECASE)
 _SIGN_OFF = re.compile(r"^[\u2014\u2013-]\s*Buffy\s*$", re.IGNORECASE)
 
 
 def strip_quoted(text: str) -> str:
-    """Drop the quoted history and signature so the model sees only new words."""
+    """Drop the quoted history under a message, and nothing else.
+
+    Only unambiguous markers cut the body: an "On ... wrote:" attribution, an
+    "Original Message" rule, a "--" signature rule, or a pasted header block that
+    starts at "From:" and continues with more header lines. Lines beginning with
+    ">" are kept on purpose: a pasted traceback is evidence, not a quote.
+    """
     lines = text.replace("\r\n", "\n").split("\n")
     kept: List[str] = []
     for index, line in enumerate(lines):
-        if _ATTRIBUTION.match(line.strip()):
+        stripped = line.strip()
+        if _ATTRIBUTION.match(stripped) or _ORIGINAL.match(stripped):
             break
-        if _ORIGINAL.match(line.strip()):
+        if stripped in {"--", "-- "}:
             break
-        if _HEADER_LINE.match(line.strip()):
-            following = [l.strip() for l in lines[index + 1 : index + 3]]
-            if any(_HEADER_LINE.match(l) for l in following):
+        if _FROM_LINE.match(stripped):
+            following = [item.strip() for item in lines[index + 1 : index + 3]]
+            if any(_HEADER_LINE.match(item) for item in following):
                 break
-        if line.strip() in {"--", "-- "}:
-            break
-        if QUOTE_MARKS.match(line):
-            continue
         kept.append(line)
 
     cleaned = "\n".join(kept)
@@ -355,11 +358,14 @@ def finalise_reply(text: str) -> str:
     cleaned = (text or "").strip()
     if not cleaned:
         raise BotError("model returned an empty reply")
+    # Cut first, sign afterwards: a long answer must never lose its sign-off, which
+    # is also the fallback the loop guard looks for when the header is stripped.
+    budget = MAX_REPLY_CHARS - len(SIGNATURE) - 2
+    if len(cleaned) > budget:
+        cut = cleaned.rfind("\n", 0, budget)
+        cleaned = cleaned[: cut if cut > 0 else budget].rstrip()
     if SIGNATURE not in cleaned:
         cleaned = f"{cleaned}\n\n{SIGNATURE}"
-    if len(cleaned) > MAX_REPLY_CHARS:
-        cut = cleaned.rfind("\n", 0, MAX_REPLY_CHARS)
-        cleaned = cleaned[: cut if cut > 0 else MAX_REPLY_CHARS].rstrip()
     return cleaned
 
 
@@ -439,16 +445,13 @@ def ask_model(
             config.api_url, data=body, headers=headers, method="POST"
         )
         try:
-            with send(request, timeout=120) as response:
+            with send(request, timeout=90) as response:
                 payload = response.read().decode("utf-8", "replace")
             return extract_reply(json.loads(payload))
         except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                detail = exc.read().decode("utf-8", "replace")[:300]
-            except Exception:
-                pass
-            last_error = BotError(f"model API returned HTTP {exc.code}. {detail}".strip())
+            # The status only. Actions logs on a public repo are public, and an
+            # echoed request body would put email text in them.
+            last_error = BotError(f"model API returned HTTP {exc.code}")
             if exc.code not in (408, 409, 425, 429, 500, 502, 503, 504):
                 raise last_error
         except urllib.error.URLError as exc:
@@ -504,15 +507,15 @@ def build_user_prompt(transcript: str) -> str:
 
 
 def summarise_entries(entries: Sequence[ThreadMessage]) -> Dict[str, Any]:
-    """Which messages in this thread are the bot's, and how many are recent.
+    """Which messages already have a reply, and how many bot replies are recent.
 
-    Bodies are needed for this, not just headers: a reply whose X-Buffy-Bot header
-    was dropped in transit is recognised by its sign-off, and that recognition is
-    what stops the bot answering the same mail every five minutes forever.
+    Every reply counts, a hand-written one by Sam included: the rule is never to
+    answer what somebody already answered. Bot authorship still comes from bodies,
+    not just headers, because a reply whose X-Buffy-Bot header was dropped in
+    transit is recognised by its sign-off, and that is what stops the bot answering
+    itself every five minutes forever.
     """
-    parents = [
-        entry.in_reply_to for entry in entries if entry.is_bot and entry.in_reply_to
-    ]
+    parents = [entry.in_reply_to for entry in entries if entry.in_reply_to]
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
     recent = 0
     for entry in entries:
