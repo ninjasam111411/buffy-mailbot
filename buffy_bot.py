@@ -9,6 +9,7 @@ Runs from GitHub Actions every five minutes (see .github/workflows/buffy-bot.yml
 or locally:
 
     python3 buffy_bot.py --dry-run     # fetch + generate, print, send nothing
+    python3 buffy_bot.py --check       # logins + one model ping, send nothing
     python3 buffy_bot.py               # fetch + generate + reply
     python3 buffy_bot.py --selftest    # offline checks, no network, no credentials
 
@@ -21,6 +22,9 @@ Settings come from the environment, or from a .env file beside this script:
     BUFFY_API_URL        optional, OpenAI-compatible chat completions endpoint
     BUFFY_MAX_PER_THREAD optional, replies per thread per 24h, default 6
     BUFFY_MAX_PER_RUN    optional, replies per run, default 5
+
+state/ignore.txt lists Message-IDs that must never be answered (mail that was in
+the mailbox before the bot existed). Delete lines as they stop mattering.
 
 Note: GitHub Actions logs are public on a public repo, so this program logs message
 ids, thread ids and counts only. It never prints email bodies or model replies.
@@ -37,7 +41,6 @@ import re
 import smtplib
 import ssl
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -47,10 +50,11 @@ from email import message_from_bytes
 from email.message import EmailMessage, Message
 from email.utils import formatdate, make_msgid, parseaddr, parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 APP_DIR = Path(__file__).resolve().parent
 PROMPT_PATH = APP_DIR / "prompts" / "buffy.md"
+IGNORE_PATH = APP_DIR / "state" / "ignore.txt"
 
 IMAP_HOST = "imap.gmail.com"
 IMAP_PORT = 993
@@ -63,9 +67,12 @@ DEFAULT_API_URL = "https://freebuff.com/api/v1/paid/chat/completions"
 BOT_HEADER = "X-Buffy-Bot"
 SIGNATURE = "\u2014 Buffy"
 
-# Gmail's own search syntax, evaluated by the server: only unread mail sent by the
-# owner with "Buffy" somewhere in the subject comes back.
-SEARCH_QUERY = '"from:me subject:Buffy is:unread"'
+# Gmail's own search syntax, evaluated by the server. Deliberately NOT is:unread:
+# opening the mail yourself before the next run must not cancel the reply. What a
+# message has already been answered is decided below, from the thread's headers.
+SEARCH_QUERY = '"from:me subject:Buffy newer_than:7d"'
+FALLBACK_DAYS = 7
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 HEADER_FIELDS = "Message-ID In-Reply-To References Subject From Date X-Buffy-Bot"
 HEADER_SPEC = (
@@ -119,6 +126,20 @@ def load_dotenv(path: Optional[Path] = None) -> None:
         value = value.strip().strip('"').strip("'")
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+def load_ignore(path: Optional[Path] = None) -> Set[str]:
+    """Message-IDs listed in state/ignore.txt, lowercased for comparison."""
+    ignore_file = path or IGNORE_PATH
+    try:
+        lines = ignore_file.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return set()
+    return {
+        line.strip().lower()
+        for line in lines
+        if line.strip() and not line.strip().startswith("#")
+    }
 
 
 def env(name: str, default: str = "") -> str:
@@ -251,6 +272,7 @@ def message_text(message: Message) -> str:
 _ATTRIBUTION = re.compile(r"^on\s.+wrote:\s*$", re.IGNORECASE)
 _ORIGINAL = re.compile(r"^-{2,}\s*(original message|forwarded message)\s*-{2,}", re.IGNORECASE)
 _HEADER_LINE = re.compile(r"^(from|sent|date|to|subject|cc):\s*\S", re.IGNORECASE)
+_SIGN_OFF = re.compile(r"^[\u2014\u2013-]\s*Buffy\s*$", re.IGNORECASE)
 
 
 def strip_quoted(text: str) -> str:
@@ -275,6 +297,25 @@ def strip_quoted(text: str) -> str:
     cleaned = "\n".join(kept)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned[:MAX_INPUT_CHARS]
+
+
+def is_bot_authored(message: Message, owner: str) -> bool:
+    """The header is the signal; the sign-off is the belt to its braces.
+
+    Gmail does not promise to keep custom headers forever, and this flag is the
+    only thing standing between the bot and answering itself in a loop.
+    """
+    if is_bot_message(message):
+        return True
+    if not owner or address_of(message) != owner:
+        return False
+    looks_like_reply = bool(_header_text(message.get("In-Reply-To"))) or bool(
+        re.match(r"^\s*re\s*:", subject_of(message), re.IGNORECASE)
+    )
+    if not looks_like_reply:
+        return False
+    lines = [line.strip() for line in message_text(message).splitlines() if line.strip()]
+    return bool(lines) and bool(_SIGN_OFF.match(lines[-1]))
 
 
 # --------------------------------------------------------------------------- #
@@ -433,6 +474,9 @@ class ThreadMessage:
     subject: str
     date: Optional[datetime]
     body: str
+    message_id: str = ""
+    in_reply_to: str = ""
+    is_bot: bool = False
 
 
 def thread_transcript(messages: Sequence[ThreadMessage]) -> str:
@@ -454,35 +498,36 @@ def build_user_prompt(transcript: str) -> str:
         "Email thread, oldest first. Sam is the owner and wrote the messages marked "
         "Sam. Buffy is you and wrote the messages marked Buffy.\n\n"
         f"{transcript}\n\n"
-        "Answer the last message from Sam. Plain text, at most 250 words, next action "
-        f"first, one next action at the end, signed {SIGNATURE}."
+        "Answer the last message above, the one from Sam. Plain text, at most 250 "
+        f"words, next action first, one next action at the end, signed {SIGNATURE}."
     )
 
 
-def summarise_thread(messages: Sequence[Message]) -> Dict[str, Any]:
-    """Pure helpers over thread headers: who replied, and how recently."""
-    bot_ids: List[str] = []
-    parents: List[str] = []
-    recent = 0
+def summarise_entries(entries: Sequence[ThreadMessage]) -> Dict[str, Any]:
+    """Which messages in this thread are the bot's, and how many are recent.
+
+    Bodies are needed for this, not just headers: a reply whose X-Buffy-Bot header
+    was dropped in transit is recognised by its sign-off, and that recognition is
+    what stops the bot answering the same mail every five minutes forever.
+    """
+    parents = [
+        entry.in_reply_to for entry in entries if entry.is_bot and entry.in_reply_to
+    ]
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-    for message in messages:
-        if not is_bot_message(message):
+    recent = 0
+    for entry in entries:
+        if not entry.is_bot or entry.date is None:
             continue
-        bot_ids.append(clean_message_id(message.get("Message-ID")))
-        parents.append(clean_message_id(message.get("In-Reply-To")))
-        try:
-            when = parsedate_to_datetime(_header_text(message.get("Date")))
-        except (TypeError, ValueError):
-            when = None
-        if when is not None and when.tzinfo is None:
+        when = entry.date
+        if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
-        if when is not None and when >= cutoff:
+        if when >= cutoff:
             recent += 1
-    return {"bot_ids": bot_ids, "parents": parents, "recent": recent}
+    return {"parents": parents, "recent": recent}
 
 
-def has_bot_reply_to(messages: Sequence[Message], parent_message_id: str) -> bool:
-    return parent_message_id in summarise_thread(messages)["parents"]
+def has_bot_reply_to(entries: Sequence[ThreadMessage], parent_message_id: str) -> bool:
+    return parent_message_id in summarise_entries(entries)["parents"]
 
 
 # --------------------------------------------------------------------------- #
@@ -494,6 +539,10 @@ def _decode(value: Any) -> str:
     if isinstance(value, bytes):
         return value.decode("ascii", "replace")
     return str(value)
+
+
+def imap_date(when: datetime) -> str:
+    return f"{when.day:02d}-{MONTHS[when.month - 1]}-{when.year}"
 
 
 def imap_search(imap: imaplib.IMAP4_SSL, criteria: Sequence[str]) -> List[str]:
@@ -572,29 +621,34 @@ def mark_seen(imap: imaplib.IMAP4_SSL, uid: str) -> None:
         log(f"uid {uid}: could not mark read: {exc}")
 
 
-def send_message(config: Config, message: EmailMessage) -> None:
+def smtp_login(config: Config) -> smtplib.SMTP_SSL:
     context = ssl.create_default_context()
+    try:
+        smtp = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=context, timeout=60)
+        smtp.login(config.address, config.app_password)
+    except (smtplib.SMTPException, OSError) as exc:
+        raise BotError(f"Gmail SMTP login failed: {exc}") from exc
+    return smtp
+
+
+def send_message(config: Config, message: EmailMessage) -> None:
     last_error: Optional[Exception] = None
     for attempt in range(2):
         try:
-            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=context, timeout=60) as smtp:
-                smtp.login(config.address, config.app_password)
+            smtp = smtp_login(config)
+            try:
                 smtp.send_message(message)
+            finally:
+                try:
+                    smtp.quit()
+                except Exception:
+                    pass
             return
-        except (smtplib.SMTPException, OSError) as exc:
-            last_error = BotError(f"SMTP send failed: {exc}")
+        except BotError as exc:
+            last_error = exc
             if attempt == 0:
                 time.sleep(2)
     raise last_error or BotError("SMTP send failed")
-
-
-def check_smtp(config: Config) -> None:
-    context = ssl.create_default_context()
-    try:
-        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=context, timeout=45) as smtp:
-            smtp.login(config.address, config.app_password)
-    except (smtplib.SMTPException, OSError) as exc:
-        raise BotError(f"Gmail SMTP login failed: {exc}") from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -602,27 +656,23 @@ def check_smtp(config: Config) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def thread_headers(imap: imaplib.IMAP4_SSL, thread_id: str) -> List[Message]:
+def thread_uids(imap: imaplib.IMAP4_SSL, thread_id: str) -> List[str]:
     if not thread_id:
         return []
-    uids = imap_search(imap, ["X-GM-THRID", thread_id])
-    return fetch_headers(imap, uids[-20:])
+    return imap_search(imap, ["X-GM-THRID", thread_id])
 
 
-def thread_bodies(
-    imap: imaplib.IMAP4_SSL, thread_id: str, owner: str
-) -> List[ThreadMessage]:
-    if not thread_id:
-        return []
-    uids = imap_search(imap, ["X-GM-THRID", thread_id])[-MAX_CONTEXT_MESSAGES:]
-    collected: List[ThreadMessage] = []
-    for uid in uids:
+def thread_entries(imap: imaplib.IMAP4_SSL, uids: Sequence[str], owner: str) -> List[ThreadMessage]:
+    """Full thread messages, oldest first. One fetch per message, used twice."""
+    entries: List[ThreadMessage] = []
+    for uid in list(uids)[-20:]:
         _, raw = fetch_message(imap, uid)
         if not raw:
             continue
         message = parse_message(raw)
-        role = "Buffy" if is_bot_message(message) else "Sam"
-        if role == "Sam" and address_of(message) != owner:
+        is_bot = is_bot_authored(message, owner)
+        role = "Buffy" if is_bot else "Sam"
+        if not is_bot and address_of(message) != owner:
             role = _header_text(message.get("From")) or "someone else"
         try:
             when = parsedate_to_datetime(_header_text(message.get("Date")))
@@ -630,28 +680,39 @@ def thread_bodies(
             when = None
         if when is not None and when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
-        collected.append(
+        entries.append(
             ThreadMessage(
                 role=role,
                 subject=subject_of(message),
                 date=when,
                 body=strip_quoted(message_text(message)),
+                message_id=clean_message_id(message.get("Message-ID")),
+                in_reply_to=clean_message_id(message.get("In-Reply-To")),
+                is_bot=is_bot,
             )
         )
-    return collected
+    return entries
 
 
-def already_answered(imap: imaplib.IMAP4_SSL, parent_message_id: str, thread: Sequence[Message]) -> bool:
-    if has_bot_reply_to(thread, parent_message_id):
-        return True
-    # Thread search only sees the inbox, so ask Gmail directly as a second opinion.
+def _index_of(entries: Sequence[ThreadMessage], message_id: str) -> int:
+    for index, entry in enumerate(entries):
+        if entry.message_id == message_id:
+            return index
+    return len(entries) - 1
+
+
+def answered_elsewhere(imap: imaplib.IMAP4_SSL, parent_message_id: str, owner: str) -> bool:
+    """Second opinion, looking at the whole inbox rather than just the thread."""
     try:
         uids = imap_search(imap, ["HEADER", "In-Reply-To", f'"{parent_message_id}"'])
     except BotError:
         log("inbox-wide In-Reply-To search unavailable, relying on the thread")
         return False
     for message in fetch_headers(imap, uids[:10]):
-        if is_bot_message(message) and parent_message_id in _header_text(message.get("In-Reply-To")):
+        if (
+            is_bot_authored(message, owner)
+            and parent_message_id in _header_text(message.get("In-Reply-To"))
+        ):
             return True
     return False
 
@@ -663,49 +724,79 @@ def handle_uid(
     *,
     dry_run: bool,
     verbose: bool,
+    ignored: Optional[Set[str]] = None,
 ) -> bool:
+    ignored = ignored or set()
     thread_id, raw = fetch_message(imap, uid)
     if not raw:
         return False
     message = parse_message(raw)
 
-    if is_bot_message(message):
+    if is_bot_authored(message, config.address):
         if verbose:
             log(f"uid {uid}: own reply, skipping")
         mark_seen(imap, uid)
         return False
     if address_of(message) != config.address:
         return False
-    if not is_buffy_subject(subject_of(message)):
-        return False
 
     parent_id = clean_message_id(message.get("Message-ID"))
     if not parent_id:
-        log(f"uid {uid}: no Message-ID, leaving it alone")
+        log(f"uid {uid}: no Message-ID, skipping for good")
+        mark_seen(imap, uid)
+        return False
+    if parent_id.lower() in ignored:
+        log(f"uid {uid}: on the pre-install ignore list")
+        mark_seen(imap, uid)
+        return False
+    if not is_buffy_subject(subject_of(message)):
+        # Gmail matches "Buffy" anywhere in the subject; this is not for the bot.
+        mark_seen(imap, uid)
         return False
 
-    thread = thread_headers(imap, thread_id)
-    if thread and already_answered(imap, parent_id, thread):
+    # Cheap check first: our own replies carry the header, so one header search
+    # settles the common case without pulling whole threads down every five minutes.
+    if answered_elsewhere(imap, parent_id, config.address):
         if verbose:
             log(f"uid {uid}: already answered")
         mark_seen(imap, uid)
         return False
 
-    recent = summarise_thread(thread)["recent"] if thread else 0
-    if recent >= config.max_per_thread:
-        log(f"uid {uid}: thread already has {recent} replies in 24h, stopping")
+    uids = thread_uids(imap, thread_id)
+    thread = thread_entries(imap, uids, config.address)
+    summary = summarise_entries(thread)
+    if parent_id in summary["parents"]:
+        # The reply is in the thread but its header did not survive; the sign-off did.
+        if verbose:
+            log(f"uid {uid}: already answered (signature match)")
+        mark_seen(imap, uid)
+        return False
+    if summary["recent"] >= config.max_per_thread:
+        log(f"uid {uid}: thread already has {summary['recent']} replies in 24h, stopping")
         mark_seen(imap, uid)
         return False
 
-    history = thread_bodies(imap, thread_id, config.address)
-    subject = subject_of(message)
-    transcript = thread_transcript(history)
-    prompt = build_user_prompt(transcript)
+    history = [entry for entry in thread[: _index_of(thread, parent_id) + 1]]
+    history = history[-MAX_CONTEXT_MESSAGES:]
+    if not history or history[-1].message_id != parent_id:
+        try:
+            when = parsedate_to_datetime(_header_text(message.get("Date")))
+        except (TypeError, ValueError):
+            when = None
+        history.append(
+            ThreadMessage(
+                role="Sam",
+                subject=subject_of(message),
+                date=when,
+                body=strip_quoted(message_text(message)),
+                message_id=parent_id,
+            )
+        )
+
+    prompt = build_user_prompt(thread_transcript(history))
 
     try:
-        reply_text = finalise_reply(
-            ask_model(config, system_prompt(), prompt)
-        )
+        reply_text = finalise_reply(ask_model(config, system_prompt(), prompt))
         failed = False
     except BotError as exc:
         log(f"uid {uid}: model failed: {str(exc)[:200]}")
@@ -715,7 +806,7 @@ def handle_uid(
     reply = build_reply(
         from_addr=config.address,
         to_addr=address_of(message) or config.address,
-        subject=subject,
+        subject=subject_of(message),
         parent_message_id=parent_id,
         references=_header_text(message.get("References")),
         body=reply_text,
@@ -726,9 +817,8 @@ def handle_uid(
         print("-" * 60)
         print(reply_text)
         print("-" * 60)
-        if not failed:
-            check_smtp(config)
-            log("SMTP login ok (no message sent)")
+        smtp_login(config).quit()
+        log("SMTP login ok (no message sent)")
         return False
 
     send_message(config, reply)
@@ -737,26 +827,34 @@ def handle_uid(
     return not failed
 
 
+def search_candidates(imap: imaplib.IMAP4_SSL) -> List[str]:
+    try:
+        return imap_search(imap, ["X-GM-RAW", SEARCH_QUERY])
+    except BotError:
+        since = imap_date(datetime.now(timezone.utc) - timedelta(days=FALLBACK_DAYS))
+        log("Gmail search extension unavailable, using a plain IMAP search")
+        return imap_search(imap, ["SUBJECT", '"Buffy"', "SINCE", since])
+
+
 def run(config: Config, *, dry_run: bool = False, limit: int = 5, verbose: bool = False) -> int:
+    ignored = load_ignore()
     imap = connect_imap(config)
     answered = 0
     try:
         status, data = imap.select("INBOX", readonly=False)
         if status != "OK":
             raise BotError(f"cannot open INBOX: {data}")
-        try:
-            candidates = imap_search(imap, ["X-GM-RAW", SEARCH_QUERY])
-        except BotError:
-            log("Gmail search extension unavailable, using a plain IMAP search")
-            candidates = imap_search(imap, ["UNSEEN", "SUBJECT", '"Buffy"'])
+        candidates = search_candidates(imap)
         if verbose:
-            log(f"{len(candidates)} unread candidate(s) from Gmail search")
+            log(f"{len(candidates)} candidate(s) from the search")
         for uid in candidates:
             if answered >= limit:
                 log(f"per-run limit of {limit} reached")
                 break
             try:
-                if handle_uid(imap, config, uid, dry_run=dry_run, verbose=verbose):
+                if handle_uid(
+                    imap, config, uid, dry_run=dry_run, verbose=verbose, ignored=ignored
+                ):
                     answered += 1
             except BotError as exc:
                 log(f"uid {uid}: {exc}")
@@ -769,521 +867,28 @@ def run(config: Config, *, dry_run: bool = False, limit: int = 5, verbose: bool 
     return answered
 
 
-# --------------------------------------------------------------------------- #
-# offline self test
-# --------------------------------------------------------------------------- #
-
-
-def _raw_email(
-    *,
-    subject: str,
-    sender: str,
-    to: str,
-    body: str,
-    message_id: str,
-    in_reply_to: Optional[str] = None,
-    references: Optional[str] = None,
-    bot: bool = False,
-    html_only: bool = False,
-    date: Optional[str] = None,
-) -> bytes:
-    message = EmailMessage()
-    message["From"] = sender
-    message["To"] = to
-    message["Subject"] = subject
-    message["Date"] = date or formatdate(localtime=False)
-    message["Message-ID"] = message_id
-    if in_reply_to:
-        message["In-Reply-To"] = in_reply_to
-    if references:
-        message["References"] = references
-    if bot:
-        message[BOT_HEADER] = "1"
-    if html_only:
-        message.set_content("<p>Need <b>help</b> with physics</p>", subtype="html")
-    else:
-        message.set_content(body)
-    return message.as_bytes()
-
-
-class _FakeResponse:
-    def __init__(self, payload: bytes) -> None:
-        self._payload = payload
-
-    def read(self) -> bytes:
-        return self._payload
-
-    def __enter__(self) -> "_FakeResponse":
-        return self
-
-    def __exit__(self, *exc: Any) -> bool:
-        return False
-
-
-def _headers_only(raw: bytes) -> bytes:
-    message = parse_message(raw)
-    lines = [f"{name}: {value}" for name, value in message.items()]
-    return ("\n".join(lines) + "\n\n").encode("utf-8", "replace")
-
-
-class _FakeImap:
-    """Enough of imaplib.IMAP4_SSL to drive run() with no network."""
-
-    def __init__(
-        self,
-        entries: Sequence[Tuple[str, str, bytes]],
-        owner: str,
-        seen: Iterable[str] = (),
-        no_gmail_search: bool = False,
-    ) -> None:
-        self.entries = list(entries)
-        self.owner = owner.lower()
-        self.seen = set(seen)
-        self.no_gmail_search = no_gmail_search
-        self.logged_out = False
-
-    def select(self, mailbox: str, readonly: bool = False) -> Tuple[str, List[bytes]]:
-        return "OK", [b"1"]
-
-    def logout(self) -> Tuple[str, List[bytes]]:
-        self.logged_out = True
-        return "BYE", [b""]
-
-    def uid(self, command: str, *args: Any) -> Tuple[str, List[Any]]:
-        if command == "SEARCH":
-            return "OK", [" ".join(self._search(args)).encode()]
-        if command == "FETCH":
-            return self._fetch(args)
-        if command == "STORE":
-            self.seen.add(str(args[0]))
-            return "OK", [b""]
-        return "NO", [None]
-
-    def _search(self, args: Sequence[str]) -> List[str]:
-        key = args[0].upper() if args else ""
-        if key == "X-GM-RAW":
-            if self.no_gmail_search:
-                raise imaplib.IMAP4.error("search is not supported here")
-            query = str(args[1]).lower() if len(args) > 1 else ""
-            found: List[str] = []
-            for uid, _, raw in self.entries:
-                if uid in self.seen:
-                    continue
-                message = parse_message(raw)
-                if "subject:buffy" in query and not is_buffy_subject(subject_of(message)):
-                    continue
-                if "from:me" in query and address_of(message) != self.owner:
-                    continue
-                found.append(uid)
-            return found
-        if key == "UNSEEN":
-            word = str(args[2]).strip('"').lower() if len(args) > 2 else "buffy"
-            return [
-                uid
-                for uid, _, raw in self.entries
-                if uid not in self.seen and word in subject_of(parse_message(raw)).lower()
-            ]
-        if key == "X-GM-THRID":
-            return [uid for uid, thrid, _ in self.entries if thrid == str(args[1])]
-        if key == "HEADER":
-            wanted = str(args[2]).strip('"')
-            return [
-                uid
-                for uid, _, raw in self.entries
-                if wanted in _header_text(parse_message(raw).get("In-Reply-To"))
-            ]
-        return []
-
-    def _fetch(self, args: Sequence[str]) -> Tuple[str, List[Any]]:
-        wanted = str(args[0]).split(",")
-        spec = str(args[1]) if len(args) > 1 else ""
-        data: List[Any] = []
-        for uid in wanted:
-            for entry_uid, thrid, raw in self.entries:
-                if entry_uid != uid:
-                    continue
-                content = _headers_only(raw) if "HEADER.FIELDS" in spec else raw
-                prefix = f"1 (X-GM-THRID {thrid} BODY[] {{{len(content)}}}".encode()
-                data.append((prefix, content))
-                break
-        return "OK", data
-
-
-def _pipeline_checks(check: Any) -> None:
-    """Drive run() end to end against a fake inbox, a fake SMTP and a fake model."""
-    owner = "sam.matthew.starner@gmail.com"
-    config = Config(address=owner, app_password="x", api_key="k")
-    sent: List[EmailMessage] = []
-    patched = ("connect_imap", "send_message", "ask_model")
-    originals = {name: globals()[name] for name in patched}
-
-    def wire(imap: _FakeImap) -> None:
-        globals()["connect_imap"] = lambda _config: imap
-
+def check(config: Config) -> int:
+    """Prove the wiring without sending mail: IMAP, SMTP, then one model call."""
+    imap = connect_imap(config)
     try:
-        globals()["send_message"] = lambda _config, message: sent.append(message)
-        globals()["ask_model"] = lambda *a, **k: "Start with units.\n\n— Buffy"
-
-        first = _FakeImap(
-            [
-                (
-                    "1",
-                    "500",
-                    _raw_email(
-                        subject="Buffy: physics",
-                        sender=owner,
-                        to=owner,
-                        message_id="<u1@mail.gmail.com>",
-                        body="Help me i dont know how to do physics",
-                    ),
-                )
-            ],
-            owner=owner,
-        )
-        wire(first)
-        answered = run(config, verbose=False)
-        check("pipeline replies once", answered == 1 and len(sent) == 1)
-        check("pipeline marks mail read", "1" in first.seen)
-        check("pipeline logs out", first.logged_out)
-        if sent:
-            reply = sent[0]
-            check("pipeline threads reply", reply["In-Reply-To"] == "<u1@mail.gmail.com>")
-            check("pipeline sets bot header", reply[BOT_HEADER] == "1")
-            check("pipeline reply subject", reply["Subject"] == "Re: Buffy: physics")
-            check("pipeline reply signed", SIGNATURE in reply.get_content())
-
-        # Same message unread again, with the sent reply already in the thread.
-        if sent:
-            first.entries.append(("2", "500", sent[0].as_bytes()))
-        first.seen.clear()
-        sent.clear()
-        run(config, verbose=False)
-        check("pipeline skips answered mail", len(sent) == 0)
-
-        # Thread cap: six recent bot replies in the same thread.
-        capped_entries: List[Tuple[str, str, bytes]] = [
-            (
-                "10",
-                "600",
-                _raw_email(
-                    subject="Buffy: again",
-                    sender=owner,
-                    to=owner,
-                    message_id="<u2@mail.gmail.com>",
-                    body="one more please",
-                ),
-            )
-        ]
-        for index in range(6):
-            capped_entries.append(
-                (
-                    str(11 + index),
-                    "600",
-                    _raw_email(
-                        subject="Re: Buffy: again",
-                        sender=owner,
-                        to=owner,
-                        message_id=f"<b{index}@mail.gmail.com>",
-                        in_reply_to=f"<c{index}@mail.gmail.com>",
-                        body="answer\n\n— Buffy",
-                        bot=True,
-                    ),
-                )
-            )
-        capped = _FakeImap(capped_entries, owner=owner)
-        wire(capped)
-        sent.clear()
-        run(config, verbose=False)
-        check("pipeline honours thread cap", len(sent) == 0 and "10" in capped.seen)
-
-        # Mail that is not for the bot.
-        other = _FakeImap(
-            [
-                (
-                    "20",
-                    "700",
-                    _raw_email(
-                        subject="buffering notes",
-                        sender=owner,
-                        to=owner,
-                        message_id="<u3@mail.gmail.com>",
-                        body="not for the bot",
-                    ),
-                )
-            ],
-            owner=owner,
-        )
-        wire(other)
-        sent.clear()
-        run(config, verbose=False)
-        check("pipeline ignores other mail", len(sent) == 0)
-
-        # Gmail search extension missing: fall back to plain IMAP search.
-        fallback = _FakeImap(
-            [
-                (
-                    "40",
-                    "900",
-                    _raw_email(
-                        subject="Buffy: fallback",
-                        sender=owner,
-                        to=owner,
-                        message_id="<u5@mail.gmail.com>",
-                        body="does the fallback work",
-                    ),
-                )
-            ],
-            owner=owner,
-            no_gmail_search=True,
-        )
-        wire(fallback)
-        sent.clear()
-        run(config, verbose=False)
-        check(
-            "pipeline falls back without Gmail search",
-            len(sent) == 1 and "40" in fallback.seen,
-        )
-
-        # Model failure still tells the owner, and does not retry forever.
-        def boom(*_a: Any, **_k: Any) -> str:
-            raise BotError("model API returned HTTP 401. bad key")
-
-        globals()["ask_model"] = boom
-        broken = _FakeImap(
-            [
-                (
-                    "30",
-                    "800",
-                    _raw_email(
-                        subject="Buffy",
-                        sender=owner,
-                        to=owner,
-                        message_id="<u4@mail.gmail.com>",
-                        body="help",
-                    ),
-                )
-            ],
-            owner=owner,
-        )
-        wire(broken)
-        sent.clear()
-        run(config, verbose=False)
-        check("pipeline sends failure note", len(sent) == 1)
-        if sent:
-            note_text = sent[0].get_content()
-            check("failure note explains", "Could not answer" in note_text and SIGNATURE in note_text)
-        check("pipeline marks failed mail read", "30" in broken.seen)
+        imap.select("INBOX", readonly=True)
+        visible = len(search_candidates(imap))
     finally:
-        for name, function in originals.items():
-            globals()[name] = function
-
-
-def selftest() -> int:
-    owner = "sam.matthew.starner@gmail.com"
-    checks: List[Tuple[str, bool]] = []
-
-    def check(name: str, condition: bool) -> None:
-        checks.append((name, bool(condition)))
-
-    # subject rules
-    check("plain subject matches", is_buffy_subject("Buffy"))
-    check("subject with colon matches", is_buffy_subject("Buffy: physics"))
-    check("replied subject matches", is_buffy_subject("Re: Buffy"))
-    check("fwd subject matches", is_buffy_subject("Fwd: RE: Buffy help"))
-    check("different subject rejected", not is_buffy_subject("buffering the stream"))
-    check("buffy mid-subject rejected", not is_buffy_subject("Hello Buffy"))
-    check("subject normalised", normalise_subject("Re: Fwd: Buffy") == "Buffy")
-
-    # parsing a user message and a bot reply
-    user_raw = _raw_email(
-        subject="Buffy: physics",
-        sender=f"Sam Starner <{owner}>",
-        to=f"Sam Starner <{owner}>",
-        message_id="<user-1@mail.gmail.com>",
-        body="Help me i dont know how to do physics\n\nOn Mon, Dec 7, 2026 at 12:50 PM "
-        "Sam Starner <sam.matthew.starner@gmail.com> wrote:\n> older text\n",
-    )
-    user = parse_message(user_raw)
-    check("from parsed", address_of(user) == owner)
-    check("not marked as bot", not is_bot_message(user))
-    check(
-        "quoted history stripped",
-        strip_quoted(message_text(user)) == "Help me i dont know how to do physics",
-    )
-
-    html_raw = _raw_email(
-        subject="Buffy",
-        sender=owner,
-        to=owner,
-        message_id="<html-1@mail.gmail.com>",
-        body="",
-        html_only=True,
-    )
-    check("html body flattened", "help" in message_text(parse_message(html_raw)).lower())
-    check("html tags removed", "<b>" not in message_text(parse_message(html_raw)))
-
-    bot_raw = _raw_email(
-        subject="Re: Buffy: physics",
-        sender=f"Sam Starner <{owner}>",
-        to=owner,
-        message_id="<bot-1@mail.gmail.com>",
-        in_reply_to="<user-1@mail.gmail.com>",
-        references="<user-1@mail.gmail.com>",
-        body="Multiply both sides by mass.\n\n\u2014 Buffy",
-        bot=True,
-    )
-    bot = parse_message(bot_raw)
-    check("bot reply detected", is_bot_message(bot))
-    check("bot reply found for parent", has_bot_reply_to([user, bot], "<user-1@mail.gmail.com>"))
-    check(
-        "unrelated parent not answered",
-        not has_bot_reply_to([user, bot], "<user-2@mail.gmail.com>"),
-    )
-    check("recent reply counted", summarise_thread([user, bot])["recent"] == 1)
-
-    old = parse_message(
-        _raw_email(
-            subject="Re: Buffy",
-            sender=owner,
-            to=owner,
-            message_id="<bot-old@mail.gmail.com>",
-            in_reply_to="<user-0@mail.gmail.com>",
-            body="old\n\n\u2014 Buffy",
-            bot=True,
-            date="Tue, 1 Jan 2019 10:00:00 -0500",
-        )
-    )
-    check("old reply not counted as recent", summarise_thread([old])["recent"] == 0)
-
-    # reply construction
-    reply = build_reply(
-        from_addr=owner,
-        to_addr=owner,
-        subject="Buffy: physics",
-        parent_message_id="<user-1@mail.gmail.com>",
-        references="<root@mail.gmail.com>",
-        body="Do this first.\n\n\u2014 Buffy",
-        message_id="<bot-2@mail.gmail.com>",
-        date="Mon, 7 Dec 2026 13:00:00 -0000",
-    )
-    check("reply subject prefixed", reply["Subject"] == "Re: Buffy: physics")
-    check("reply keeps parent", reply["In-Reply-To"] == "<user-1@mail.gmail.com>")
-    check(
-        "references chain extended",
-        reply["References"].split()
-        == ["<root@mail.gmail.com>", "<user-1@mail.gmail.com>"],
-    )
-    check("reply carries bot header", reply[BOT_HEADER] == "1")
-    check("reply is plain text", reply.get_content_type() == "text/plain")
-    check(
-        "reply body intact",
-        "Do this first." in reply.get_content(),
-    )
-    again = build_reply(
-        from_addr=owner,
-        to_addr=owner,
-        subject="Re: Buffy",
-        parent_message_id="<user-1@mail.gmail.com>",
-        body="x\n\n\u2014 Buffy",
-    )
-    check("re: not doubled", again["Subject"] == "Re: Buffy")
-
-    # reply finalising
-    check("signature added once", finalise_reply("Answer").count(SIGNATURE) == 1)
-    check(
-        "existing signature kept",
-        finalise_reply("Answer\n\n\u2014 Buffy").strip().endswith(SIGNATURE),
-    )
-    note = failure_note("model API returned HTTP 401. bad key")
-    check("failure note is short", len(note.splitlines()) <= 4 and SIGNATURE in note)
-
-    # prompt + payload
-    persona = system_prompt()
-    check("persona has no date placeholder", "{{DATE}}" not in persona)
-    check("persona names the signature", SIGNATURE.split()[-1] in persona)
-    transcript = thread_transcript(
-        [
-            ThreadMessage("Sam", "Buffy", None, "first question"),
-            ThreadMessage("Buffy", "Re: Buffy", None, "first answer"),
-        ]
-    )
-    check("transcript keeps both authors", "From: Sam" in transcript and "From: Buffy" in transcript)
-    payload = build_payload("claude-sonnet-5-5", "sys", build_user_prompt(transcript))
-    check("payload model", payload["model"] == "claude-sonnet-5-5")
-    check("payload not streaming", payload["stream"] is False)
-    check("payload roles", [m["role"] for m in payload["messages"]] == ["system", "user"])
-
-    # API parsing + request shape
-    calls: List[Any] = []
-
-    def fake_opener(request: Any, timeout: int = 0) -> _FakeResponse:
-        calls.append(request)
-        return _FakeResponse(
-            json.dumps({"choices": [{"message": {"content": "Do the reading."}}]}).encode()
-        )
-
-    config = Config(address=owner, app_password="x", api_key="k")
-    text = ask_model(config, "sys", "user", opener=fake_opener, sleep=lambda _s: None)
-    check("api reply parsed", text == "Do the reading.")
-    check("api used bearer auth", calls and calls[0].get_header("Authorization") == "Bearer k")
-    check("api hit default url", calls and calls[0].full_url == DEFAULT_API_URL)
-    list_reply = extract_reply(
-        {"choices": [{"message": {"content": [{"type": "text", "text": "a"}, {"text": "b"}]}}]}
-    )
-    check("list content joined", list_reply == "ab")
-    try:
-        extract_reply({"choices": []})
-    except BotError:
-        empty_raised = True
-    else:
-        empty_raised = False
-    check("empty choices rejected", empty_raised)
-
-    # config parsing
-    with tempfile.TemporaryDirectory() as tmp:
-        dotenv = Path(tmp) / ".env"
-        dotenv.write_text(
-            'GMAIL_ADDRESS="me@example.com"\nGMAIL_APP_PASSWORD=abcd efgh\n'
-            "FREEBUFF_API_KEY=secret\nBUFFY_MAX_PER_RUN=2\n",
-            encoding="utf-8",
-        )
-        saved = {k: os.environ.get(k) for k in (
-            "GMAIL_ADDRESS",
-            "GMAIL_APP_PASSWORD",
-            "FREEBUFF_API_KEY",
-            "BUFFY_MAX_PER_RUN",
-        )}
-        for key in saved:
-            os.environ.pop(key, None)
         try:
-            load_dotenv(dotenv)
-            parsed = config_from_env()
-            check("dotenv address", parsed.address == "me@example.com")
-            check("dotenv password unspaced", parsed.app_password == "abcdefgh")
-            check("dotenv run limit", parsed.max_per_run == 2)
-            check("default model", parsed.model == DEFAULT_MODEL)
-        finally:
-            for key, value in saved.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-
-    try:
-        config_from_env()
-        missing_raises = False
-    except BotError as exc:
-        missing_raises = "GMAIL" in str(exc) and "FREEBUFF_API_KEY" in str(exc)
-    check("missing settings reported", missing_raises)
-
-    # End to end over a fake inbox.
-    _pipeline_checks(check)
-
-    failures = [name for name, ok in checks if not ok]
-    for name in failures:
-        print(f"FAIL  {name}")
-    print(f"selftest: {len(checks) - len(failures)}/{len(checks)} checks passed")
-    return 1 if failures else 0
+            imap.logout()
+        except Exception:
+            pass
+    log("gmail login: ok")
+    smtp_login(config).quit()
+    log("smtp login: ok")
+    answer = ask_model(
+        config,
+        "You are a health check. Reply with the single word OK and nothing else.",
+        "ping",
+    )
+    log(f"model ping: ok ({answer.strip()[:40]!r})")
+    log(f"search: ok ({visible} Buffy message(s) visible)")
+    return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -1294,13 +899,16 @@ def selftest() -> int:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Reply to Buffy mail in Gmail.")
     parser.add_argument("--dry-run", action="store_true", help="generate and print, send nothing")
+    parser.add_argument("--check", action="store_true", help="test logins and the model, send nothing")
     parser.add_argument("--selftest", action="store_true", help="offline checks, no network")
     parser.add_argument("--limit", type=int, default=0, help="max replies this run")
     parser.add_argument("--verbose", action="store_true", help="log every candidate")
     args = parser.parse_args(argv)
 
     if args.selftest:
-        return selftest()
+        from tests.test_bot import selftest as offline_checks
+
+        return offline_checks()
 
     load_dotenv()
     try:
@@ -1317,8 +925,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 0
 
-    limit = args.limit if args.limit and args.limit > 0 else config.max_per_run
     try:
+        if args.check:
+            return check(config)
+        limit = args.limit if args.limit and args.limit > 0 else config.max_per_run
         run(config, dry_run=args.dry_run, limit=limit, verbose=args.verbose)
     except BotError as exc:
         print(f"buffy: {exc}", file=sys.stderr)
