@@ -12,6 +12,7 @@ or locally:
     python3 buffy_bot.py --check       # logins + one model ping, send nothing
     python3 buffy_bot.py               # fetch + generate + reply
     python3 buffy_bot.py --selftest    # offline checks, no network, no credentials
+    python3 buffy_bot.py --demo        # offline walkthrough with a fake inbox
 
 Settings come from the environment, or from a .env file beside this script:
 
@@ -68,10 +69,12 @@ BOT_HEADER = "X-Buffy-Bot"
 BOT_ANSWER_HEADER = "X-Buffy-Answers"
 SIGNATURE = "\u2014 Buffy"
 
-# Gmail's own search syntax, evaluated by the server. Deliberately NOT is:unread:
-# opening the mail yourself before the next run must not cancel the reply. What a
-# message has already been answered is decided below, from the thread's headers.
-SEARCH_QUERY = '"from:me subject:Buffy newer_than:7d"'
+# Gmail's own search syntax, evaluated by the server.
+SEARCH_QUERY = '"from:me subject:Buffy is:unread"'
+# A second pass, because Gmail marks a mail read the moment it is opened: a question
+# opened on a phone before the next run is no longer unread, and must still be
+# answered. Dedupe stays thread-based, so the two passes cannot answer twice.
+RECENT_QUERY = '"from:me subject:Buffy newer_than:{days}d"'
 FALLBACK_DAYS = 7
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -83,6 +86,7 @@ RETRYABLE_STATUS = (408, 409, 425, 429, 500, 502, 503, 504)
 MAX_CONTEXT_MESSAGES = 8
 MAX_BODY_CHARS = 1500
 MAX_INPUT_CHARS = 4000
+MAX_REPLY_WORDS = 250
 MAX_REPLY_CHARS = 6000
 
 
@@ -301,6 +305,9 @@ def message_text(message: Message) -> str:
     return plain or ""
 
 
+_SENTENCE_END = re.compile(r"[.!?](?=\s|$)")
+_WORD = re.compile(r"\S+")
+
 _ATTRIBUTION = re.compile(r"^on\s.+wrote:\s*$", re.IGNORECASE)
 _ORIGINAL = re.compile(r"^-{2,}\s*(original message|forwarded message)\s*-{2,}", re.IGNORECASE)
 _HEADER_LINE = re.compile(r"^(from|sent|date|to|subject|cc):\s*\S", re.IGNORECASE)
@@ -406,12 +413,36 @@ def build_reply(
     return reply
 
 
+def _word_count(text: str) -> int:
+    return len(text.split())
+
+
+def clamp_words(text: str, limit: int) -> str:
+    """Cut text to at most `limit` words, at a sentence break when one is close.
+
+    A hard cut mid-sentence loses the single next action the persona promises, so
+    a sentence break in the second half of the budget wins. Anything else is cut
+    at the last whole word and marked with an ellipsis, which adds no extra word.
+    """
+    matches = list(_WORD.finditer(text))
+    if len(matches) <= limit:
+        return text
+    trimmed = text[: matches[limit - 1].end()].rstrip()
+    ends = [match.end() for match in _SENTENCE_END.finditer(trimmed)]
+    if ends and ends[-1] >= len(trimmed) // 2:
+        return trimmed[: ends[-1]].rstrip()
+    return trimmed.rstrip(" ,;:-.") + "\u2026"
+
+
 def finalise_reply(text: str) -> str:
     cleaned = (text or "").strip()
     if not cleaned:
         raise BotError("model returned an empty reply")
     # Cut first, sign afterwards: a long answer must never lose its sign-off, which
     # is also the fallback the loop guard looks for when the header is stripped.
+    if _word_count(cleaned) > MAX_REPLY_WORDS:
+        # The sign-off is counted inside the ceiling, so it cannot be what is cut.
+        cleaned = clamp_words(cleaned, MAX_REPLY_WORDS - _word_count(SIGNATURE))
     budget = MAX_REPLY_CHARS - len(SIGNATURE) - 2
     if len(cleaned) > budget:
         cut = cleaned.rfind("\n", 0, budget)
@@ -865,13 +896,32 @@ def handle_uid(
     return not failed
 
 
+def recent_query(days: int = FALLBACK_DAYS) -> str:
+    return RECENT_QUERY.format(days=days)
+
+
 def search_candidates(imap: imaplib.IMAP4_SSL) -> List[str]:
+    """UIDs worth looking at: unread first, then recent mail that was opened."""
+    found: List[str] = []
+
+    def extend(uids: Sequence[str]) -> None:
+        for uid in uids:
+            if uid not in found:
+                found.append(uid)
+
     try:
-        return imap_search(imap, ["X-GM-RAW", SEARCH_QUERY])
+        extend(imap_search(imap, ["X-GM-RAW", SEARCH_QUERY]))
     except BotError:
         since = imap_date(datetime.now(timezone.utc) - timedelta(days=FALLBACK_DAYS))
         log("Gmail search extension unavailable, using a plain IMAP search")
-        return imap_search(imap, ["SUBJECT", '"Buffy"', "SINCE", since])
+        extend(imap_search(imap, ["SUBJECT", '"Buffy"', "SINCE", since]))
+        return found
+    try:
+        extend(imap_search(imap, ["X-GM-RAW", recent_query()]))
+    except BotError as exc:
+        # The unread pass already ran; this one only widens it.
+        log(f"recent-mail search skipped: {str(exc)[:120]}")
+    return found
 
 
 def run(config: Config, *, dry_run: bool = False, limit: int = 5, verbose: bool = False) -> int:
@@ -939,6 +989,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="generate and print, send nothing")
     parser.add_argument("--check", action="store_true", help="test logins and the model, send nothing")
     parser.add_argument("--selftest", action="store_true", help="offline checks, no network")
+    parser.add_argument("--demo", action="store_true", help="offline walkthrough, no network")
     parser.add_argument("--limit", type=int, default=0, help="max replies this run")
     parser.add_argument("--verbose", action="store_true", help="log every candidate")
     args = parser.parse_args(argv)
@@ -947,6 +998,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from tests.test_bot import selftest as offline_checks
 
         return offline_checks()
+    if args.demo:
+        from tests.test_bot import demo as offline_demo
+
+        return offline_demo()
 
     load_dotenv()
     try:
