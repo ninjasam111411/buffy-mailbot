@@ -1,0 +1,36 @@
+name: apply-fix5
+
+# Temporary. Applies fix6a, fix6b and fix6c once, then this workflow and the
+# patches are deleted.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply the patches
+        run: |
+          for patch in fix6a.patch fix6b.patch fix6c.patch; do
+            git apply --check "$patch"
+            git apply "$patch"
+          done
+      - name: Verify the result byte for byte
+        run: |
+          test "$(git hash-object buffy_bot.py)" = "10635b03e1ec22c1441dbc6e39138748f798644a"
+          test "$(git hash-object tests/test_bot.py)" = "faed5358526332b336f90402970de1fadb53c49a"
+          test "$(git hash-object README.md)" = "7d73f922ca2975bbe135aa0cc8505beb2474314d"
+          echo verified
+      - name: Commit and push
+        run: |
+          git config user.name "buffy-bot"
+          git config user.email "buffy-bot@users.noreply.github.com"
+          git add buffy_bot.py tests/test_bot.py README.md
+          git commit -m "Never send twice and collapse repeated sign-offs"
+          git push
