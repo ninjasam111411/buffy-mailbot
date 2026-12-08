@@ -907,6 +907,12 @@ def selftest() -> int:
     near_limit = " ".join(f"word{index}" for index in range(249))
     check("249 words in stays within the ceiling", len(finalise_reply(near_limit).split()) <= MAX_REPLY_WORDS)
     check("the ceiling keeps the sign-off", finalise_reply(at_limit).rstrip().endswith(SIGNATURE))
+    quoted_sig = finalise_reply("Quoting: \u2014 Buffy\n\nand then the answer continues.")
+    check("a quoted sign-off still gets one at the end", quoted_sig.rstrip().endswith(SIGNATURE))
+    check("the quoted line survives", "Quoting: \u2014 Buffy" in quoted_sig)
+    check("only one line ends the reply", quoted_sig.rstrip().splitlines()[-1] == SIGNATURE)
+    dateless = ThreadMessage("Buffy", "Re: Buffy", None, "no date", is_bot=True)
+    check("an undated bot reply counts toward the cap", recent_bot_replies([dateless]) == 1)
     check(
         "the plan's search string is the one used",
         buffy_bot.SEARCH_QUERY == '"from:me subject:Buffy is:unread"',
