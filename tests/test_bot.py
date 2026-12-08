@@ -94,7 +94,7 @@ def _raw_email(
     if bot:
         message[BOT_HEADER] = "1"
     if html_only:
-        message.set_content("<p>Need <b>help</b> with physics</p>", subtype="html")
+        message.set_content("<p>Need <b>help</b> with the build</p>", subtype="html")
     else:
         message.set_content(body)
     return message.as_bytes()
@@ -201,7 +201,7 @@ class _FakeImap:
 
 def _pipeline_checks(check: Any) -> None:
     """Drive run() end to end against a fake inbox, a fake SMTP and a fake model."""
-    owner = "sam.matthew.starner@gmail.com"
+    owner = "owner@example.com"
     config = Config(address=owner, app_password="x", api_key="k")
     sent: List[EmailMessage] = []
     prompts: List[str] = []
@@ -236,7 +236,7 @@ def _pipeline_checks(check: Any) -> None:
 
         # 1. the ordinary case
         first = _FakeImap(
-            [question("1", "500", "Buffy: physics", "Help me i dont know how to do physics", "<u1@mail.gmail.com>")],
+            [question("1", "500", "Buffy: sample", "an ordinary question", "<u1@example.com>")],
             owner=owner,
         )
         wire(first)
@@ -246,9 +246,9 @@ def _pipeline_checks(check: Any) -> None:
         check("pipeline logs out", first.logged_out)
         if sent:
             reply = sent[0]
-            check("pipeline threads reply", reply["In-Reply-To"] == "<u1@mail.gmail.com>")
+            check("pipeline threads reply", reply["In-Reply-To"] == "<u1@example.com>")
             check("pipeline sets bot header", reply[BOT_HEADER] == "1")
-            check("pipeline reply subject", reply["Subject"] == "Re: Buffy: physics")
+            check("pipeline reply subject", reply["Subject"] == "Re: Buffy: sample")
             check("pipeline reply signed", SIGNATURE in reply.get_content())
         check(
             "pipeline searches unread Buffy mail first",
@@ -273,8 +273,8 @@ def _pipeline_checks(check: Any) -> None:
         # 3. two unanswered mails in one thread: each answer fits its own message
         pair = _FakeImap(
             [
-                question("3", "550", "Buffy: first", "first question", "<p1@mail.gmail.com>"),
-                question("4", "550", "Buffy: first", "second question", "<p2@mail.gmail.com>"),
+                question("3", "550", "Buffy: first", "first question", "<p1@example.com>"),
+                question("4", "550", "Buffy: first", "second question", "<p2@example.com>"),
             ],
             owner=owner,
         )
@@ -296,7 +296,7 @@ def _pipeline_checks(check: Any) -> None:
 
         # 4. the thread cap
         capped_entries: List[Tuple[str, str, bytes]] = [
-            question("10", "600", "Buffy: again", "one more please", "<u2@mail.gmail.com>")
+            question("10", "600", "Buffy: again", "one more please", "<u2@example.com>")
         ]
         for index in range(6):
             capped_entries.append(
@@ -307,8 +307,8 @@ def _pipeline_checks(check: Any) -> None:
                         subject="Re: Buffy: again",
                         sender=owner,
                         to=owner,
-                        message_id=f"<b{index}@mail.gmail.com>",
-                        in_reply_to=f"<c{index}@mail.gmail.com>",
+                        message_id=f"<b{index}@example.com>",
+                        in_reply_to=f"<c{index}@example.com>",
                         body="answer\n\n\u2014 Buffy",
                     ),
                 )
@@ -322,8 +322,8 @@ def _pipeline_checks(check: Any) -> None:
         # 5. mail that is not for the bot
         other = _FakeImap(
             [
-                question("20", "700", "About buffy", "not addressed to the bot", "<u3@mail.gmail.com>"),
-                question("21", "700", "Hello Buffy", "only mentions the name", "<u6@mail.gmail.com>"),
+                question("20", "700", "About buffy", "not addressed to the bot", "<u3@example.com>"),
+                question("21", "700", "Hello Buffy", "only mentions the name", "<u6@example.com>"),
             ],
             owner=owner,
         )
@@ -334,11 +334,11 @@ def _pipeline_checks(check: Any) -> None:
 
         # 6. the pre-install ignore list
         ignored = _FakeImap(
-            [question("25", "720", "Buffy: old", "pre-install backlog", "<old@mail.gmail.com>")],
+            [question("25", "720", "Buffy: old", "pre-install backlog", "<old@example.com>")],
             owner=owner,
         )
         wire(ignored)
-        setattr(buffy_bot, "load_ignore", lambda: {"<old@mail.gmail.com>"})
+        setattr(buffy_bot, "load_ignore", lambda: {"<old@example.com>"})
         sent.clear()
         run(config, verbose=False)
         check("pipeline honours the ignore list", len(sent) == 0 and "25" in ignored.seen)
@@ -346,7 +346,7 @@ def _pipeline_checks(check: Any) -> None:
 
         # 7. Gmail search extension missing: fall back to plain IMAP search
         fallback = _FakeImap(
-            [question("40", "900", "Buffy: fallback", "does the fallback work", "<u5@mail.gmail.com>")],
+            [question("40", "900", "Buffy: fallback", "does the fallback work", "<u5@example.com>")],
             owner=owner,
             no_gmail_search=True,
         )
@@ -358,7 +358,7 @@ def _pipeline_checks(check: Any) -> None:
         # 8. a hand-written answer already counts, so the owner is not answered twice
         hand = _FakeImap(
             [
-                question("50", "950", "Buffy: hand", "already handled", "<h1@mail.gmail.com>"),
+                question("50", "950", "Buffy: hand", "already handled", "<h1@example.com>"),
                 (
                     "51",
                     "950",
@@ -366,8 +366,8 @@ def _pipeline_checks(check: Any) -> None:
                         subject="Re: Buffy: hand",
                         sender=owner,
                         to=owner,
-                        message_id="<h2@mail.gmail.com>",
-                        in_reply_to="<h1@mail.gmail.com>",
+                        message_id="<h2@example.com>",
+                        in_reply_to="<h1@example.com>",
                         body="I sorted it out myself.\n\nSam",
                     ),
                 ),
@@ -382,7 +382,7 @@ def _pipeline_checks(check: Any) -> None:
         check(
             "pipeline never answers an answered question",
             "50" in hand.seen
-            and not any(message["In-Reply-To"] == "<h1@mail.gmail.com>" for message in sent),
+            and not any(message["In-Reply-To"] == "<h1@example.com>" for message in sent),
         )
 
         # 9. model failure still tells the owner, and does not retry forever
@@ -391,7 +391,7 @@ def _pipeline_checks(check: Any) -> None:
 
         setattr(buffy_bot, "ask_model", boom)
         broken = _FakeImap(
-            [question("30", "800", "Buffy", "help", "<u4@mail.gmail.com>")],
+            [question("30", "800", "Buffy", "help", "<u4@example.com>")],
             owner=owner,
         )
         wire(broken)
@@ -409,7 +409,7 @@ def _pipeline_checks(check: Any) -> None:
 
         setattr(buffy_bot, "ask_model", flaky)
         retry = _FakeImap(
-            [question("60", "960", "Buffy: retry", "please try again", "<r1@mail.gmail.com>")],
+            [question("60", "960", "Buffy: retry", "please try again", "<r1@example.com>")],
             owner=owner,
         )
         wire(retry)
@@ -428,7 +428,7 @@ def _pipeline_checks(check: Any) -> None:
                     subject="Buffy: long",
                     sender=owner,
                     to=owner,
-                    message_id="<l0@mail.gmail.com>",
+                    message_id="<l0@example.com>",
                     body="the question",
                     date="Mon, 7 Dec 2026 13:00:00 -0000",
                 ),
@@ -443,8 +443,8 @@ def _pipeline_checks(check: Any) -> None:
                         subject="Re: Buffy: long",
                         sender=owner,
                         to=owner,
-                        message_id=f"<l{index + 1}@mail.gmail.com>",
-                        in_reply_to=f"<x{index}@mail.gmail.com>",
+                        message_id=f"<l{index + 1}@example.com>",
+                        in_reply_to=f"<x{index}@example.com>",
                         body="an old answer\n\n\u2014 Buffy",
                         date="Tue, 1 Jan 2019 10:00:00 -0500",
                     ),
@@ -457,13 +457,13 @@ def _pipeline_checks(check: Any) -> None:
         run(config, verbose=False)
         check(
             "a parent outside the fetch window still answers",
-            len(sent) == 1 and sent[0]["In-Reply-To"] == "<l0@mail.gmail.com>" and "70" in long_thread.seen,
+            len(sent) == 1 and sent[0]["In-Reply-To"] == "<l0@example.com>" and "70" in long_thread.seen,
         )
 
         # 12. a thread that cannot be read completely is never answered twice
         unreadable = _FakeImap(
             [
-                question("80", "980", "Buffy: half read", "already answered once", "<q1@mail.gmail.com>"),
+                question("80", "980", "Buffy: half read", "already answered once", "<q1@example.com>"),
                 (
                     "81",
                     "980",
@@ -471,8 +471,8 @@ def _pipeline_checks(check: Any) -> None:
                         subject="Re: Buffy: half read",
                         sender=owner,
                         to=owner,
-                        message_id="<r2@mail.gmail.com>",
-                        in_reply_to="<q1@mail.gmail.com>",
+                        message_id="<r2@example.com>",
+                        in_reply_to="<q1@example.com>",
                         body="the answer\n\n\u2014 Buffy",
                         date="Tue, 1 Jan 2019 10:00:00 -0500",
                     ),
@@ -489,7 +489,7 @@ def _pipeline_checks(check: Any) -> None:
 
         # 13. a refused thread search means unknown, not empty
         refused = _FakeImap(
-            [question("90", "990", "Buffy: refused", "does this answer", "<s1@mail.gmail.com>")],
+            [question("90", "990", "Buffy: refused", "does this answer", "<s1@example.com>")],
             owner=owner,
             refuse_thread_search=True,
         )
@@ -509,7 +509,7 @@ def demo() -> int:
     No network, no credentials, no mail: the IMAP client, the SMTP client and the
     HTTP transport are all replaced, so this runs on a laptop with no keys set.
     """
-    owner = "sam.matthew.starner@gmail.com"
+    owner = "owner@example.com"
     config = Config(address=owner, app_password="x", api_key="k")
     sent: List[EmailMessage] = []
     calls = {"model": 0}
@@ -574,21 +574,21 @@ def demo() -> int:
                 ),
             )
 
-        physics = mail(
+        sample_mail = mail(
             "25",
             "500",
-            "Buffy: physics",
-            "Help me i dont know how to do physics\n\n"
-            "On Sun, Dec 6, 2026 at 9:12 PM Sam Starner <sam@example.com> wrote:\n"
+            "Buffy: sample",
+            "an ordinary question\n\n"
+            "On Sun, Dec 6, 2026 at 9:12 PM Sam <owner@example.com> wrote:\n"
             "> earlier answer about units\n> and another quoted line\n",
-            "<physics@mail.gmail.com>",
+            "<sample@example.com>",
         )
 
         print("Buffy offline demo: fake inbox, fake SMTP, fake model API.")
         print("No network, no credentials, no mail sent.\n")
 
-        print("1. --dry-run on the unanswered physics mail")
-        imap = wire([physics])
+        print("1. --dry-run on the unanswered sample mail")
+        imap = wire([sample_mail])
         sent.clear()
         before = calls["model"]
         run(config, dry_run=True, verbose=True)
@@ -599,10 +599,10 @@ def demo() -> int:
         own_reply = mail(
             "26",
             "500",
-            "Re: Buffy: physics",
+            "Re: Buffy: sample",
             answer,
-            "<own@mail.gmail.com>",
-            in_reply_to="<physics@mail.gmail.com>",
+            "<own@example.com>",
+            in_reply_to="<sample@example.com>",
             bot=True,
         )
         imap = wire([own_reply])
@@ -616,17 +616,17 @@ def demo() -> int:
         asked = mail(
             "28",
             "501",
-            "Buffy: physics",
-            "Help me i dont know how to do physics",
-            "<physics2@mail.gmail.com>",
+            "Buffy: sample",
+            "an ordinary question",
+            "<sample2@example.com>",
         )
         answered = mail(
             "27",
             "501",
-            "Re: Buffy: physics",
+            "Re: Buffy: sample",
             answer,
-            "<answered@mail.gmail.com>",
-            in_reply_to="<physics2@mail.gmail.com>",
+            "<answered@example.com>",
+            in_reply_to="<sample2@example.com>",
             bot=True,
         )
         imap = wire([asked, answered])
@@ -638,7 +638,7 @@ def demo() -> int:
 
         print("4. loop guard: six answers already in this thread today")
         capped: List[Tuple[str, str, bytes]] = [
-            mail("35", "600", "Buffy: again", "one more please", "<cap-question@mail.gmail.com>")
+            mail("35", "600", "Buffy: again", "one more please", "<cap-question@example.com>")
         ]
         for index in range(6):
             capped.append(
@@ -647,8 +647,8 @@ def demo() -> int:
                     "600",
                     "Re: Buffy: again",
                     "an answer\n\n\u2014 Buffy",
-                    f"<cap{index}@mail.gmail.com>",
-                    in_reply_to=f"<other{index}@mail.gmail.com>",
+                    f"<cap{index}@example.com>",
+                    in_reply_to=f"<other{index}@example.com>",
                     bot=True,
                 )
             )
@@ -660,7 +660,7 @@ def demo() -> int:
         print(f"   capped mail marked read: {'35' in imap.seen}\n")
 
         print("5. quoted history")
-        raw_body = message_text(parse_message(physics[2]))
+        raw_body = message_text(parse_message(sample_mail[2]))
         print(f"   raw message: {len(raw_body)} characters")
         print(f"   after strip_quoted: {strip_quoted(raw_body)!r}\n")
 
@@ -680,7 +680,7 @@ def demo() -> int:
 
 
 def selftest() -> int:
-    owner = "sam.matthew.starner@gmail.com"
+    owner = "owner@example.com"
     checks: List[Tuple[str, bool]] = []
 
     def check(name: str, condition: bool) -> None:
@@ -688,7 +688,7 @@ def selftest() -> int:
 
     # subject rules
     check("plain subject matches", is_buffy_subject("Buffy"))
-    check("subject with colon matches", is_buffy_subject("Buffy: physics"))
+    check("subject with colon matches", is_buffy_subject("Buffy: sample"))
     check("replied subject matches", is_buffy_subject("Re: Buffy"))
     check("fwd subject matches", is_buffy_subject("Fwd: RE: Buffy help"))
     check("different subject rejected", not is_buffy_subject("buffering the stream"))
@@ -697,12 +697,12 @@ def selftest() -> int:
 
     # parsing a user message and a bot reply
     user_raw = _raw_email(
-        subject="Buffy: physics",
-        sender=f"Sam Starner <{owner}>",
-        to=f"Sam Starner <{owner}>",
-        message_id="<user-1@mail.gmail.com>",
-        body="Help me i dont know how to do physics\n\nOn Mon, Dec 7, 2026 at 12:50 PM "
-        "Sam Starner <sam.matthew.starner@gmail.com> wrote:\n> older text\n",
+        subject="Buffy: sample",
+        sender=f"Sam <{owner}>",
+        to=f"Sam <{owner}>",
+        message_id="<user-1@example.com>",
+        body="an ordinary question\n\nOn Mon, Dec 7, 2026 at 12:50 PM "
+        "Sam <owner@example.com> wrote:\n> older text\n",
     )
     user = parse_message(user_raw)
     check("from parsed", address_of(user) == owner)
@@ -710,9 +710,9 @@ def selftest() -> int:
     check("not bot authored", not is_bot_authored(user, owner))
     check(
         "quoted history stripped",
-        strip_quoted(message_text(user)) == "Help me i dont know how to do physics",
+        strip_quoted(message_text(user)) == "an ordinary question",
     )
-    headerish = "Subject: my struggle\nTo: nobody\n\nI cannot do physics, help"
+    headerish = "Subject: my struggle\nTo: nobody\n\nI cannot get this working, help"
     check("a header-ish body survives", strip_quoted(headerish) == headerish)
     check(
         "a pasted traceback survives",
@@ -729,7 +729,7 @@ def selftest() -> int:
     check(
         "a wrapped attribution is stripped",
         strip_quoted(
-            "the question\n\nOn Mon, Dec 7, 2026 at 12:50 PM Sam Starner\n"
+            "the question\n\nOn Mon, Dec 7, 2026 at 12:50 PM Sam\n"
             "<sam@example.com> wrote:\n> old thread\n"
         )
         == "the question",
@@ -741,7 +741,7 @@ def selftest() -> int:
         subject="Buffy",
         sender=owner,
         to=owner,
-        message_id="<html-1@mail.gmail.com>",
+        message_id="<html-1@example.com>",
         body="",
         html_only=True,
     )
@@ -749,12 +749,12 @@ def selftest() -> int:
     check("html tags removed", "<b>" not in message_text(parse_message(html_raw)))
 
     bot_raw = _raw_email(
-        subject="Re: Buffy: physics",
-        sender=f"Sam Starner <{owner}>",
+        subject="Re: Buffy: sample",
+        sender=f"Sam <{owner}>",
         to=owner,
-        message_id="<bot-1@mail.gmail.com>",
-        in_reply_to="<user-1@mail.gmail.com>",
-        references="<user-1@mail.gmail.com>",
+        message_id="<bot-1@example.com>",
+        in_reply_to="<user-1@example.com>",
+        references="<user-1@example.com>",
         body="Multiply both sides by mass.\n\n\u2014 Buffy",
         bot=True,
     )
@@ -778,30 +778,30 @@ def selftest() -> int:
     bot_entry = entry_of(bot_raw)
     check(
         "bot reply found for parent",
-        already_answered([user_entry, bot_entry], "<user-1@mail.gmail.com>"),
+        already_answered([user_entry, bot_entry], "<user-1@example.com>"),
     )
     check(
         "unrelated parent not answered",
-        not already_answered([user_entry, bot_entry], "<user-2@mail.gmail.com>"),
+        not already_answered([user_entry, bot_entry], "<user-2@example.com>"),
     )
     check("recent reply counted", recent_bot_replies([user_entry, bot_entry]) == 1)
     hand_raw = _raw_email(
-        subject="Re: Buffy: physics",
+        subject="Re: Buffy: sample",
         sender=owner,
         to=owner,
-        message_id="<hand-1@mail.gmail.com>",
-        in_reply_to="<user-1@mail.gmail.com>",
+        message_id="<hand-1@example.com>",
+        in_reply_to="<user-1@example.com>",
         body="Handled it myself.\n\nSam",
     )
     check(
         "a hand-written answer counts too",
-        already_answered([user_entry, entry_of(hand_raw)], "<user-1@mail.gmail.com>"),
+        already_answered([user_entry, entry_of(hand_raw)], "<user-1@example.com>"),
     )
     check(
         "a reply found only by its answers header counts",
         already_answered(
-            [ThreadMessage("Buffy", "Re: Buffy", None, "x", answers="<lost@mail.gmail.com>")],
-            "<lost@mail.gmail.com>",
+            [ThreadMessage("Buffy", "Re: Buffy", None, "x", answers="<lost@example.com>")],
+            "<lost@example.com>",
         ),
     )
 
@@ -810,8 +810,8 @@ def selftest() -> int:
             subject="Re: Buffy",
             sender=owner,
             to=owner,
-            message_id="<bot-2@mail.gmail.com>",
-            in_reply_to="<user-1@mail.gmail.com>",
+            message_id="<bot-2@example.com>",
+            in_reply_to="<user-1@example.com>",
             body="no signature here",
         )
     )
@@ -821,18 +821,18 @@ def selftest() -> int:
             subject="Re: Buffy",
             sender=owner,
             to=owner,
-            message_id="<bot-3@mail.gmail.com>",
-            in_reply_to="<user-1@mail.gmail.com>",
+            message_id="<bot-3@example.com>",
+            in_reply_to="<user-1@example.com>",
             body="signature only\n\n\u2014 Buffy",
         )
     )
     check("signature alone marks a reply as bot mail", is_bot_authored(stripped, owner))
     fresh = parse_message(
         _raw_email(
-            subject="Buffy: physics",
+            subject="Buffy: sample",
             sender=owner,
             to=owner,
-            message_id="<user-2@mail.gmail.com>",
+            message_id="<user-2@example.com>",
             body="a question\n\n\u2014 Buffy",
         )
     )
@@ -842,8 +842,8 @@ def selftest() -> int:
         subject="Re: Buffy",
         sender=owner,
         to=owner,
-        message_id="<bot-old@mail.gmail.com>",
-        in_reply_to="<user-0@mail.gmail.com>",
+        message_id="<bot-old@example.com>",
+        in_reply_to="<user-0@example.com>",
         body="old\n\n\u2014 Buffy",
         bot=True,
         date="Tue, 1 Jan 2019 10:00:00 -0500",
@@ -857,24 +857,24 @@ def selftest() -> int:
     reply = build_reply(
         from_addr=owner,
         to_addr=owner,
-        subject="Buffy: physics",
-        parent_message_id="<user-1@mail.gmail.com>",
-        references="<root@mail.gmail.com>",
+        subject="Buffy: sample",
+        parent_message_id="<user-1@example.com>",
+        references="<root@example.com>",
         body="Do this first.\n\n\u2014 Buffy",
-        message_id="<bot-2@mail.gmail.com>",
+        message_id="<bot-2@example.com>",
         date="Mon, 7 Dec 2026 13:00:00 -0000",
     )
-    check("reply subject prefixed", reply["Subject"] == "Re: Buffy: physics")
-    check("reply keeps parent", reply["In-Reply-To"] == "<user-1@mail.gmail.com>")
+    check("reply subject prefixed", reply["Subject"] == "Re: Buffy: sample")
+    check("reply keeps parent", reply["In-Reply-To"] == "<user-1@example.com>")
     check(
         "references chain extended",
         reply["References"].split()
-        == ["<root@mail.gmail.com>", "<user-1@mail.gmail.com>"],
+        == ["<root@example.com>", "<user-1@example.com>"],
     )
     check("reply carries bot header", reply[BOT_HEADER] == "1")
     check(
         "reply records the parent it answers",
-        reply[BOT_ANSWER_HEADER] == "<user-1@mail.gmail.com>",
+        reply[BOT_ANSWER_HEADER] == "<user-1@example.com>",
     )
     check("reply is plain text", reply.get_content_type() == "text/plain")
     check("reply body intact", "Do this first." in reply.get_content())
@@ -882,7 +882,7 @@ def selftest() -> int:
         from_addr=owner,
         to_addr=owner,
         subject="Re: Buffy",
-        parent_message_id="<user-1@mail.gmail.com>",
+        parent_message_id="<user-1@example.com>",
         body="x\n\n\u2014 Buffy",
     )
     check("re: not doubled", again["Subject"] == "Re: Buffy")
