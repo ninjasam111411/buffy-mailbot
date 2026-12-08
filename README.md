@@ -36,10 +36,10 @@ stays green while you set things up.
 
 ## What it does, and how it decides
 
-- Searches `from:me subject:Buffy is:unread` over IMAP, then makes a second pass
-  over the last seven days, so a mail you opened on your phone still gets answered.
-  After that it checks the thread itself. Gmail matches "Buffy" anywhere in a
-  subject, so a mail is only answered when the subject *starts* with `Buffy`.
+- Searches `from:me subject:Buffy is:unread` over IMAP, then checks the thread
+  itself. Handled mail is marked read, so it drops out of the next search. Gmail
+  matches "Buffy" anywhere in a subject, so a mail is only answered when the
+  subject *starts* with `Buffy`.
 - Never answers a message twice: it looks for any reply to that message, and a
   reply you wrote by hand counts too. The `X-Buffy-Bot` header is the main signal,
   with the `— Buffy` sign-off as the fallback for when the header is stripped.

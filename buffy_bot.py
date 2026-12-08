@@ -69,12 +69,9 @@ BOT_HEADER = "X-Buffy-Bot"
 BOT_ANSWER_HEADER = "X-Buffy-Answers"
 SIGNATURE = "\u2014 Buffy"
 
-# Gmail's own search syntax, evaluated by the server.
+# Gmail's own search syntax, evaluated by the server. is:unread is the filter the
+# plan names: handled mail is marked read, so it drops out of the next search.
 SEARCH_QUERY = '"from:me subject:Buffy is:unread"'
-# A second pass, because Gmail marks a mail read the moment it is opened: a question
-# opened on a phone before the next run is no longer unread, and must still be
-# answered. Dedupe stays thread-based, so the two passes cannot answer twice.
-RECENT_QUERY = '"from:me subject:Buffy newer_than:{days}d"'
 FALLBACK_DAYS = 7
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -440,13 +437,14 @@ def finalise_reply(text: str) -> str:
         raise BotError("model returned an empty reply")
     # Cut first, sign afterwards: a long answer must never lose its sign-off, which
     # is also the fallback the loop guard looks for when the header is stripped.
-    if _word_count(cleaned) > MAX_REPLY_WORDS:
-        # The sign-off is counted inside the ceiling, so it cannot be what is cut.
-        cleaned = clamp_words(cleaned, MAX_REPLY_WORDS - _word_count(SIGNATURE))
-    budget = MAX_REPLY_CHARS - len(SIGNATURE) - 2
-    if len(cleaned) > budget:
-        cut = cleaned.rfind("\n", 0, budget)
-        cleaned = cleaned[: cut if cut > 0 else budget].rstrip()
+    # The sign-off is part of the 250-word ceiling, so its words are reserved first.
+    word_budget = MAX_REPLY_WORDS - _word_count(SIGNATURE)
+    if _word_count(cleaned) > word_budget:
+        cleaned = clamp_words(cleaned, word_budget)
+    char_budget = MAX_REPLY_CHARS - len(SIGNATURE) - 2
+    if len(cleaned) > char_budget:
+        cut = cleaned.rfind("\n", 0, char_budget)
+        cleaned = cleaned[: cut if cut > 0 else char_budget].rstrip()
     if SIGNATURE not in cleaned:
         cleaned = f"{cleaned}\n\n{SIGNATURE}"
     return cleaned
@@ -896,32 +894,13 @@ def handle_uid(
     return not failed
 
 
-def recent_query(days: int = FALLBACK_DAYS) -> str:
-    return RECENT_QUERY.format(days=days)
-
-
 def search_candidates(imap: imaplib.IMAP4_SSL) -> List[str]:
-    """UIDs worth looking at: unread first, then recent mail that was opened."""
-    found: List[str] = []
-
-    def extend(uids: Sequence[str]) -> None:
-        for uid in uids:
-            if uid not in found:
-                found.append(uid)
-
     try:
-        extend(imap_search(imap, ["X-GM-RAW", SEARCH_QUERY]))
+        return imap_search(imap, ["X-GM-RAW", SEARCH_QUERY])
     except BotError:
         since = imap_date(datetime.now(timezone.utc) - timedelta(days=FALLBACK_DAYS))
         log("Gmail search extension unavailable, using a plain IMAP search")
-        extend(imap_search(imap, ["SUBJECT", '"Buffy"', "SINCE", since]))
-        return found
-    try:
-        extend(imap_search(imap, ["X-GM-RAW", recent_query()]))
-    except BotError as exc:
-        # The unread pass already ran; this one only widens it.
-        log(f"recent-mail search skipped: {str(exc)[:120]}")
-    return found
+        return imap_search(imap, ["SUBJECT", '"Buffy"', "SINCE", since])
 
 
 def run(config: Config, *, dry_run: bool = False, limit: int = 5, verbose: bool = False) -> int:

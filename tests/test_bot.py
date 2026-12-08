@@ -254,10 +254,6 @@ def _pipeline_checks(check: Any) -> None:
             bool(first.searches)
             and first.searches[0] == ["X-GM-RAW", '"from:me subject:Buffy is:unread"'],
         )
-        check(
-            "pipeline also scans mail already opened",
-            any("newer_than" in search[1] for search in first.searches if len(search) > 1),
-        )
 
         # 2. the same mail again, now answered: the header is gone but the sign-off stays
         if sent:
@@ -906,11 +902,15 @@ def selftest() -> int:
     check("a long reply is cut to the word ceiling", len(wordy.split()) <= MAX_REPLY_WORDS)
     check("a cut reply keeps its sign-off", wordy.rstrip().endswith(SIGNATURE))
     check("a short reply is untouched", finalise_reply("Short answer.").splitlines()[0] == "Short answer.")
+    at_limit = " ".join(f"word{index}" for index in range(250))
+    check("250 words in stays within the ceiling", len(finalise_reply(at_limit).split()) <= MAX_REPLY_WORDS)
+    near_limit = " ".join(f"word{index}" for index in range(249))
+    check("249 words in stays within the ceiling", len(finalise_reply(near_limit).split()) <= MAX_REPLY_WORDS)
+    check("the ceiling keeps the sign-off", finalise_reply(at_limit).rstrip().endswith(SIGNATURE))
     check(
         "the plan's search string is the one used",
         buffy_bot.SEARCH_QUERY == '"from:me subject:Buffy is:unread"',
     )
-    check("the recent pass widens it", "newer_than:7d" in buffy_bot.recent_query())
 
     # prompt + payload
     persona = system_prompt()
