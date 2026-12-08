@@ -95,6 +95,10 @@ class TransientError(BotError):
     """A failure worth retrying: the next run should try this mail again."""
 
 
+class EmptyReply(BotError):
+    """The model answered, but with nothing left once the body was cleaned."""
+
+
 # --------------------------------------------------------------------------- #
 # configuration
 # --------------------------------------------------------------------------- #
@@ -432,9 +436,13 @@ def clamp_words(text: str, limit: int) -> str:
 
 
 def _strip_sign_off(text: str) -> str:
-    """Drop a trailing sign-off line, so exactly one can be added at the end."""
+    """Drop trailing sign-off lines, so exactly one can be added at the end.
+
+    The rule is _SIGN_OFF, the same one the loop guard uses, so a "- Buffy" the
+    guard would read as the bot's own is never left in the body to be doubled up.
+    """
     lines = text.rstrip().splitlines()
-    while lines and lines[-1].strip().lower() == SIGNATURE.lower():
+    while lines and _SIGN_OFF.match(lines[-1].strip()):
         lines.pop()
     return "\n".join(lines).rstrip()
 
@@ -444,7 +452,7 @@ def finalise_reply(text: str) -> str:
     # at the end, and a trailing one must not be counted twice.
     cleaned = _strip_sign_off((text or "").strip())
     if not cleaned:
-        raise BotError("model returned an empty reply")
+        raise EmptyReply("the model returned an empty reply")
     # Cut to the body budget, then sign once: the sign-off is inside the ceiling.
     cleaned = clamp_words(cleaned, MAX_REPLY_WORDS - _word_count(SIGNATURE))
     char_budget = MAX_REPLY_CHARS - len(SIGNATURE) - 2
@@ -454,12 +462,15 @@ def finalise_reply(text: str) -> str:
     return f"{cleaned}\n\n{SIGNATURE}"
 
 
-def failure_note(error: str) -> str:
+def failure_note(error: str, *, empty: bool = False) -> str:
     first = (error or "unknown error").strip().splitlines()[0][:200]
-    return (
-        "Could not answer this one: " + first + "\n"
-        "Fix: check the FREEBUFF_API_KEY secret, then send the email again.\n\n" + SIGNATURE
+    # An empty answer is not a key problem, so it must not send anyone to the secret.
+    fix = (
+        "the model sent no text; send the mail again in a minute."
+        if empty
+        else "check the FREEBUFF_API_KEY secret, then send the email again."
     )
+    return f"Could not answer this one: {first}\nFix: {fix}\n\n{SIGNATURE}"
 
 
 # --------------------------------------------------------------------------- #
@@ -834,6 +845,7 @@ def handle_uid(
     if not is_buffy_subject(subject_of(message)):
         # Gmail matches "Buffy" anywhere in the subject; this is not for the bot, so
         # it is left alone: the bot never marks mail it refuses to answer.
+        log(f"uid {uid}: subject does not start with Buffy, left alone")
         return False
 
     # One rule, one owner: the thread decides. It sees every reply, whoever wrote
@@ -876,7 +888,7 @@ def handle_uid(
         return False
     except BotError as exc:
         log(f"uid {uid}: model failed: {str(exc)[:200]}")
-        reply_text = failure_note(str(exc))
+        reply_text = failure_note(str(exc), empty=isinstance(exc, EmptyReply))
         failed = True
 
     reply = build_reply(
