@@ -1,0 +1,55 @@
+name: scrub-mailbox-fixtures
+
+# Temporary: replaces the fixture strings copied from a real mailbox with examples,
+# verifies the result byte for byte, then this workflow is deleted.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scrub:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Replace the fixture data
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          pairs = [
+              ("sam.matthew.starner@gmail.com", "owner@example.com"),
+              ("@mail.gmail.com>", "@example.com>"),
+              ("<physics2@example.com>", "<sample2@example.com>"),
+              ("<physics@example.com>", "<sample@example.com>"),
+              ("physics[2]", "sample_mail[2]"),
+              ("<physics@mail.gmail.com>", "<sample@example.com>"),
+              ("Sam Starner <sam@example.com>", "Sam <owner@example.com>"),
+              ("Buffy: physics", "Buffy: sample"),
+              ("Help me i dont know how to do physics", "an ordinary question"),
+              ("with physics", "with the build"),
+              ("I cannot do physics, help", "I cannot get this working, help"),
+              ("physics = mail(", "sample_mail = mail("),
+              ("wire([physics])", "wire([sample_mail])"),
+              ("the unanswered physics mail", "the unanswered sample mail"),
+              ("Sam Starner", "Sam"),
+          ]
+
+          path = Path("tests/test_bot.py")
+          text = path.read_text(encoding="utf-8")
+          for old, new in pairs:
+              text = text.replace(old, new)
+          path.write_text(text, encoding="utf-8")
+          PY
+      - name: Verify the result byte for byte
+        run: test "$(git hash-object tests/test_bot.py)" = "725e7944c62bb44abbdd5e371dbee0b47203ef8f"
+      - name: Commit and push
+        run: |
+          git config user.name "buffy-bot"
+          git config user.email "buffy-bot@users.noreply.github.com"
+          git add tests/test_bot.py
+          git commit -m "Replace real mailbox fixtures with examples"
+          git push
