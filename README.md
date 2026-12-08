@@ -36,9 +36,10 @@ stays green while you set things up.
 
 ## What it does, and how it decides
 
-- Searches `from:me subject:Buffy newer_than:7d` over IMAP, then checks the thread
-  itself. Gmail matches "Buffy" anywhere in a subject, so a mail is only answered
-  when the subject *starts* with `Buffy`.
+- Searches `from:me subject:Buffy is:unread` over IMAP, then makes a second pass
+  over the last seven days, so a mail you opened on your phone still gets answered.
+  After that it checks the thread itself. Gmail matches "Buffy" anywhere in a
+  subject, so a mail is only answered when the subject *starts* with `Buffy`.
 - Never answers a message twice: it looks for any reply to that message, and a
   reply you wrote by hand counts too. The `X-Buffy-Bot` header is the main signal,
   with the `— Buffy` sign-off as the fallback for when the header is stripped.
@@ -46,8 +47,9 @@ stays green while you set things up.
   tries again: nothing is sent and nothing is marked read. A rejected key (401 or
   403) is not worth retrying, so that one sends a short note instead.
 - Sends the last eight messages of the thread (quoted history removed) and answers
-  the newest one, plain text: the prompt asks for at most 250 words, and anything
-  longer than 6,000 characters is cut. Threaded with `In-Reply-To` and `References`.
+  the newest one, plain text. The prompt asks for at most 250 words, and a longer
+  answer is cut at a sentence break inside that budget, sign-off kept. Threaded with
+  `In-Reply-To` and `References`.
 - Stops after 6 answers in one thread per day, and after 5 answers in one run.
 - `state/ignore.txt` holds Message-IDs that must never be answered, one per line.
   Mail that was in the mailbox before you installed the bot belongs there.
@@ -73,6 +75,7 @@ python3 buffy_bot.py --check     # IMAP, SMTP and one model call; sends nothing
 python3 buffy_bot.py --dry-run   # prints the reply it would send
 python3 buffy_bot.py             # actually replies
 python3 buffy_bot.py --selftest  # offline checks, no network, no credentials
+python3 buffy_bot.py --demo      # offline walkthrough: fake inbox, nothing sent
 ```
 
 Python 3.9 or newer, standard library only: nothing to install.
