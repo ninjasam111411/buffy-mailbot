@@ -832,8 +832,8 @@ def handle_uid(
         mark_seen(imap, uid)
         return False
     if not is_buffy_subject(subject_of(message)):
-        # Gmail matches "Buffy" anywhere in the subject; this is not for the bot.
-        mark_seen(imap, uid)
+        # Gmail matches "Buffy" anywhere in the subject; this is not for the bot, so
+        # it is left alone: the bot never marks mail it refuses to answer.
         return False
 
     # One rule, one owner: the thread decides. It sees every reply, whoever wrote
@@ -962,7 +962,8 @@ def check(config: Config) -> int:
         "You are a health check. Reply with the single word OK and nothing else.",
         "ping",
     )
-    log(f"model ping: ok ({answer.strip()[:40]!r})")
+    # The text itself never reaches the log: Actions logs on a public repo are public.
+    log(f"model ping: ok ({len(answer.split())} word(s) back)")
     log(f"search: ok ({visible} Buffy message(s) visible)")
     return 0
 

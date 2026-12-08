@@ -329,7 +329,7 @@ def _pipeline_checks(check: Any) -> None:
         wire(other)
         sent.clear()
         run(config, verbose=False)
-        check("pipeline ignores other mail", len(sent) == 0 and "20" in other.seen and "21" in other.seen)
+        check("pipeline ignores other mail", len(sent) == 0 and "20" not in other.seen and "21" not in other.seen)
 
         # 6. the pre-install ignore list
         ignored = _FakeImap(
