@@ -1,0 +1,36 @@
+name: apply-fix3
+
+# Temporary. Applies the three patches once, then this workflow and the patches are
+# deleted.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply the patches
+        run: |
+          for patch in fix4a.patch fix4b.patch fix4c.patch; do
+            git apply --check "$patch"
+            git apply "$patch"
+          done
+      - name: Verify the result byte for byte
+        run: |
+          test "$(git hash-object buffy_bot.py)" = "2fe3031fcf1647d9f40918afed53804703aee564"
+          test "$(git hash-object tests/test_bot.py)" = "b622da28e0c4627afe935fdb0780d17fedcac03a"
+          test "$(git hash-object README.md)" = "e0301e4d9aebc098f4c2f88a10a08b2febb764f2"
+          echo verified
+      - name: Commit and push
+        run: |
+          git config user.name "buffy-bot"
+          git config user.email "buffy-bot@users.noreply.github.com"
+          git add buffy_bot.py tests/test_bot.py README.md
+          git commit -m "Leave refused mail alone and keep model text out of the log"
+          git push
