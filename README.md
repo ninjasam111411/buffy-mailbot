@@ -55,7 +55,9 @@ stays green while you set things up.
   `In-Reply-To` and `References`.
 - Stops after 6 answers in one thread per day, and after 5 answers in one run.
 - `state/ignore.txt` holds Message-IDs that must never be answered, one per line.
-  Mail that was in the mailbox before you installed the bot belongs there.
+  It ships empty. While it is empty, any `Buffy…` mail already unread in the INBOX
+  when you first set the secrets will be answered, so add those Message-IDs first
+  if you want them left alone.
 
 ## Options
 
