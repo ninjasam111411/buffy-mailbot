@@ -1,0 +1,35 @@
+name: apply-fix6
+
+# Temporary. Applies fix7a and fix7b once, then this workflow and the patches are
+# deleted.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply the patches
+        run: |
+          for patch in fix7a.patch fix7b.patch; do
+            git apply --check "$patch"
+            git apply "$patch"
+          done
+      - name: Verify the result byte for byte
+        run: |
+          test "$(git hash-object buffy_bot.py)" = "f5422f51d35c5c4cffb3d3259e40ff3182920366"
+          test "$(git hash-object tests/test_bot.py)" = "ec555bff4f0c897633f2f6f65a59146cfe0140d7"
+          echo verified
+      - name: Commit and push
+        run: |
+          git config user.name "buffy-bot"
+          git config user.email "buffy-bot@users.noreply.github.com"
+          git add buffy_bot.py tests/test_bot.py
+          git commit -m "Turn dropped IMAP sockets into logged errors"
+          git push

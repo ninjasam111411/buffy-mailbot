@@ -1,0 +1,39 @@
+--- a/buffy_bot.py
++++ b/buffy_bot.py
+@@ -680,7 +680,11 @@
+ 
+ 
+ def fetch_message(imap: imaplib.IMAP4_SSL, uid: str, spec: str = FULL_SPEC) -> Tuple[str, Optional[bytes]]:
+-    status, data = imap.uid("FETCH", uid, spec)
++    try:
++        status, data = imap.uid("FETCH", uid, spec)
++    except (imaplib.IMAP4.error, OSError) as exc:
++        # A socket that dies here must not escape as a traceback and fail the job.
++        raise TransientError(f"IMAP fetch failed for uid {uid}: {exc}") from exc
+     if status != "OK" or not data:
+         return "", None
+     thread_id = ""
+@@ -936,7 +940,10 @@
+     imap = connect_imap(config)
+     answered = 0
+     try:
+-        status, data = imap.select("INBOX", readonly=False)
++        try:
++            status, data = imap.select("INBOX", readonly=False)
++        except (imaplib.IMAP4.error, OSError) as exc:
++            raise TransientError(f"cannot open INBOX: {exc}") from exc
+         if status != "OK":
+             raise BotError(f"cannot open INBOX: {data}")
+         candidates = search_candidates(imap)
+@@ -966,7 +973,10 @@
+     """Prove the wiring without sending mail: IMAP, SMTP, then one model call."""
+     imap = connect_imap(config)
+     try:
+-        imap.select("INBOX", readonly=True)
++        try:
++            imap.select("INBOX", readonly=True)
++        except (imaplib.IMAP4.error, OSError) as exc:
++            raise TransientError(f"cannot open INBOX: {exc}") from exc
+         visible = len(search_candidates(imap))
+     finally:
+         try:
