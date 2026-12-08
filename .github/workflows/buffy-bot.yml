@@ -3,7 +3,7 @@ name: buffy-mailbot
 # Answers mail you send yourself with a subject starting with "Buffy".
 #
 # Repo secrets (Settings -> Secrets and variables -> Actions), never committed:
-#   GMAIL_ADDRESS        the mailbox to watch, e.g. sam.matthew.starner@gmail.com
+#   GMAIL_ADDRESS        the mailbox to watch, e.g. you@gmail.com
 #   GMAIL_APP_PASSWORD   16-character Google app password (2FA must be on)
 #   FREEBUFF_API_KEY     key from freebuff.com/account/api
 # Optional repo variables: BUFFY_MODEL (default claude-sonnet-5-5), BUFFY_API_URL,
