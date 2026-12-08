@@ -923,6 +923,8 @@ def selftest() -> int:
         only_sign = False
     except EmptyReply:
         only_sign = True
+    doubled = finalise_reply("Answer.\n\n\u2014 Buffy\n\n- Buffy")
+    check("a doubled sign-off is collapsed", doubled.splitlines() == ["Answer.", "", SIGNATURE])
     check("a reply that is only a sign-off is refused", only_sign)
     empty_hint = failure_note("the model returned an empty reply", empty=True)
     check("an empty reply does not blame the key", "FREEBUFF_API_KEY" not in empty_hint)
@@ -1001,7 +1003,10 @@ def selftest() -> int:
     saved_login = buffy_bot.smtp_login
 
     class _DeadSmtp:
+        sent = 0
+
         def send_message(self, _message: Any) -> None:
+            _DeadSmtp.sent += 1
             raise smtplib.SMTPServerDisconnected("connection lost")
 
         def quit(self) -> None:
@@ -1016,6 +1021,7 @@ def selftest() -> int:
     finally:
         buffy_bot.smtp_login = saved_login
     check("a dead smtp connection becomes a bot error", smtp_wrapped)
+    check("a dropped send is not retried, so no second copy", _DeadSmtp.sent == 1)
 
     # dates and the ignore list
     check("imap date format", imap_date(datetime(2026, 12, 7, tzinfo=timezone.utc)) == "07-Dec-2026")

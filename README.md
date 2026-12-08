@@ -40,8 +40,9 @@ stays green while you set things up.
   itself. Handled mail is marked read, so it drops out of the next search. Gmail
   matches "Buffy" anywhere in a subject, so a mail is only answered when the
   subject *starts* with `Buffy`.
-- Scans unread mail only, so a `Buffy…` mail you open before the next run is not
-  answered. Leave it unread and the reply arrives within about five minutes.
+- Scans the INBOX for unread mail only: a `Buffy…` mail you open before the next
+  run is not answered, and one sitting in Trash, Spam or an archive is not seen at
+  all. Leave it unread in the INBOX and the reply arrives within about five minutes.
 - Never answers a message twice: it looks for any reply to that message, and a
   reply you wrote by hand counts too. The `X-Buffy-Bot` header is the main signal,
   with the `— Buffy` sign-off as the fallback for when the header is stripped.

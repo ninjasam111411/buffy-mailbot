@@ -442,7 +442,7 @@ def _strip_sign_off(text: str) -> str:
     guard would read as the bot's own is never left in the body to be doubled up.
     """
     lines = text.rstrip().splitlines()
-    while lines and _SIGN_OFF.match(lines[-1].strip()):
+    while lines and (_SIGN_OFF.match(lines[-1].strip()) or not lines[-1].strip()):
         lines.pop()
     return "\n".join(lines).rstrip()
 
@@ -736,27 +736,34 @@ def smtp_login(config: Config) -> smtplib.SMTP_SSL:
 def send_message(
     config: Config, message: EmailMessage, *, sleep: Any = time.sleep
 ) -> None:
-    last_error: Optional[Exception] = None
+    """Connect and send. Only the login is retried, never the send itself.
+
+    A connection can drop after the server has already taken the mail, so a second
+    send_message() could deliver a second copy. The retry covers the login, which is
+    the half that fails without consequences.
+    """
+    smtp: Optional[smtplib.SMTP_SSL] = None
+    login_error: Optional[BotError] = None
     for attempt in range(2):
         try:
             smtp = smtp_login(config)
-            try:
-                smtp.send_message(message)
-            finally:
-                try:
-                    smtp.quit()
-                except Exception:
-                    pass
-            return
+            break
         except BotError as exc:
-            last_error = exc
-        except (smtplib.SMTPException, OSError) as exc:
-            # The connection can drop after the server already took the mail. The
-            # run has to carry on, and the error text can quote the address.
-            last_error = BotError(f"Gmail SMTP send failed: {exc}")
-        if attempt == 0:
-            sleep(2)
-    raise last_error or BotError("SMTP send failed")
+            login_error = exc
+            if attempt == 0:
+                sleep(2)
+    if smtp is None:
+        raise login_error or BotError("Gmail SMTP login failed")
+    try:
+        smtp.send_message(message)
+    except (smtplib.SMTPException, OSError) as exc:
+        # The run has to carry on, and the error text can quote the address.
+        raise BotError(f"Gmail SMTP send failed: {exc}") from exc
+    finally:
+        try:
+            smtp.quit()
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------- #
