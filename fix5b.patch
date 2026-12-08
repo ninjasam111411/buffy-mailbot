@@ -1,0 +1,32 @@
+--- a/tests/test_bot.py
++++ b/tests/test_bot.py
+@@ -29,6 +29,7 @@
+     SIGNATURE,
+     BotError,
+     Config,
++    EmptyReply,
+     ThreadMessage,
+     TransientError,
+     address_of,
+@@ -911,6 +912,21 @@
+     check("a quoted sign-off still gets one at the end", quoted_sig.rstrip().endswith(SIGNATURE))
+     check("the quoted line survives", "Quoting: \u2014 Buffy" in quoted_sig)
+     check("only one line ends the reply", quoted_sig.rstrip().splitlines()[-1] == SIGNATURE)
++    for variant in ("\u2014 Buffy", "\u2013 Buffy", "- Buffy"):
++        once = finalise_reply(f"Answer.\n\n{variant}")
++        check(
++            f"a {variant!r} sign-off is not doubled",
++            once.splitlines()[-1] == SIGNATURE and variant not in once.splitlines()[:-1],
++        )
++    try:
++        finalise_reply("\u2014 Buffy")
++        only_sign = False
++    except EmptyReply:
++        only_sign = True
++    check("a reply that is only a sign-off is refused", only_sign)
++    empty_hint = failure_note("the model returned an empty reply", empty=True)
++    check("an empty reply does not blame the key", "FREEBUFF_API_KEY" not in empty_hint)
++    check("a real failure still names the key", "FREEBUFF_API_KEY" in failure_note("HTTP 401"))
+     dateless = ThreadMessage("Buffy", "Re: Buffy", None, "no date", is_bot=True)
+     check("an undated bot reply counts toward the cap", recent_bot_replies([dateless]) == 1)
+     check(
